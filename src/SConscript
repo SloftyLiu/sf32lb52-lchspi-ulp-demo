@@ -1,0 +1,12 @@
+Import('RTT_ROOT')
+Import('rtconfig')
+from building import *
+
+cwd = GetCurrentDir()
+src = ['main.c', 'ft6146_mt.c', 'lcd.c']
+
+CPPPATH = [cwd, str(Dir('#'))]
+
+group = DefineGroup('touch_transform', src, depend = [''], CPPPATH = CPPPATH)
+
+Return('group')

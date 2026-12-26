@@ -1,0 +1,28 @@
+# Build outputs
+build_*/
+project/build_*/
+project/.sconsign.dblite
+project/*.log
+*.log
+*.o
+*.d
+*.elf
+*.bin
+*.hex
+*.map
+*.asm
+
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
+
+# Serial capture / debug logs
+serial_*.log
+
+# Editor / IDE
+.vscode/
+.idea/
+*.code-workspace
+.DS_Store
+Thumbs.db
