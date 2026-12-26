@@ -224,18 +224,14 @@ static void apply_rotate_delta(float delta_deg)
     }
 }
 
-#ifndef BSP_KEY1_PIN
-#define BSP_KEY1_PIN            34
-#endif
 #ifndef BSP_KEY2_PIN
 #define BSP_KEY2_PIN            43
-#endif
-#ifndef BSP_KEY1_ACTIVE_HIGH
-#define BSP_KEY1_ACTIVE_HIGH    1
 #endif
 #ifndef BSP_KEY2_ACTIVE_HIGH
 #define BSP_KEY2_ACTIVE_HIGH    1
 #endif
+
+#define MOD_AXIS_LOCK_PX        3.0f
 
 #define KEY_DEBOUNCE_POLLS      3
 
@@ -298,12 +294,12 @@ static void gesture_loop(void)
     rt_uint16_t single_x = 0;
     rt_uint16_t single_y = 0;
     int drag_mode = 0;
+    float mod_acc_x = 0.0f;
+    float mod_acc_y = 0.0f;
     uint32_t perf_frames = 0;
     rt_tick_t perf_last_ms;
-    struct key_state key1;
     struct key_state key2;
 
-    key_init(&key1, BSP_KEY1_PIN, BSP_KEY1_ACTIVE_HIGH);
     key_init(&key2, BSP_KEY2_PIN, BSP_KEY2_ACTIVE_HIGH);
     last_render_ms = rt_tick_get_millisecond();
     perf_last_ms = last_render_ms;
@@ -335,12 +331,14 @@ static void gesture_loop(void)
             }
         }
 
-        key_update(&key1);
         key_update(&key2);
 
         if (count == 2)
         {
             single_down = RT_FALSE;
+            drag_mode = 0;
+            mod_acc_x = 0.0f;
+            mod_acc_y = 0.0f;
             if (!gesture_started)
             {
                 gesture_started = RT_TRUE;
@@ -436,54 +434,89 @@ static void gesture_loop(void)
             int slot = cur[0].active ? 0 : 1;
             rt_uint16_t x = cur[slot].x;
             rt_uint16_t y = cur[slot].y;
-            /* KEY1: rotate, KEY2: zoom, no key: move. KEY1 wins if both are held. */
-            int mode = key1.stable ? 1 : (key2.stable ? 2 : 0);
 
-            if (single_down && mode == drag_mode)
+            if (!single_down)
+            {
+                single_x = x;
+                single_y = y;
+                single_down = RT_TRUE;
+                drag_mode = 0;
+                mod_acc_x = 0.0f;
+                mod_acc_y = 0.0f;
+            }
+            else
             {
                 float dx = (float)x - (float)single_x;
                 float dy = (float)y - (float)single_y;
 
-                if (mode == 1)
+                if (key2.stable)
                 {
-                    /* Up/down drag rotates: down -> clockwise, up -> counter-clockwise. */
-                    apply_rotate_delta(dy * ROTATE_DEG_PER_PX);
-                }
-                else if (mode == 2)
-                {
-                    /* Up/down drag zooms: up -> zoom in, down -> zoom out. */
-                    apply_zoom_factor(expf(-dy * ZOOM_PER_PX));
+                    if (drag_mode == 0)
+                    {
+                        /* Wait until the drag direction is clear, then lock
+                           the whole touch drag to that axis. */
+                        mod_acc_x += dx;
+                        mod_acc_y += dy;
+                        if (fabsf(mod_acc_x) + fabsf(mod_acc_y) >= MOD_AXIS_LOCK_PX)
+                        {
+                            drag_mode = (fabsf(mod_acc_x) >= fabsf(mod_acc_y)) ? 1 : 2;
+                            dx = mod_acc_x;
+                            dy = mod_acc_y;
+                            mod_acc_x = 0.0f;
+                            mod_acc_y = 0.0f;
+                        }
+                    }
+
+                    if (drag_mode == 1)
+                    {
+                        /* KEY2 + left/right drag: right -> CW, left -> CCW. */
+                        apply_rotate_delta(dx * ROTATE_DEG_PER_PX);
+                    }
+                    else if (drag_mode == 2)
+                    {
+                        /* KEY2 + up/down drag: up -> zoom in, down -> zoom out. */
+                        apply_zoom_factor(expf(-dy * ZOOM_PER_PX));
+                    }
                 }
                 else
                 {
-                    float nx = img_center_x + dx;
-                    float ny = img_center_y + dy;
+                    if (drag_mode != 0)
+                    {
+                        /* KEY2 was released while dragging: skip this frame
+                           and go back to move mode. */
+                        drag_mode = 0;
+                        mod_acc_x = 0.0f;
+                        mod_acc_y = 0.0f;
+                    }
+                    else
+                    {
+                        float nx = img_center_x + dx;
+                        float ny = img_center_y + dy;
 
-                    if (nx < 0.0f)
-                    {
-                        nx = 0.0f;
+                        if (nx < 0.0f)
+                        {
+                            nx = 0.0f;
+                        }
+                        else if (nx > (float)SCREEN_W)
+                        {
+                            nx = (float)SCREEN_W;
+                        }
+                        if (ny < 0.0f)
+                        {
+                            ny = 0.0f;
+                        }
+                        else if (ny > (float)SCREEN_H)
+                        {
+                            ny = (float)SCREEN_H;
+                        }
+                        img_center_x = nx;
+                        img_center_y = ny;
                     }
-                    else if (nx > (float)SCREEN_W)
-                    {
-                        nx = (float)SCREEN_W;
-                    }
-                    if (ny < 0.0f)
-                    {
-                        ny = 0.0f;
-                    }
-                    else if (ny > (float)SCREEN_H)
-                    {
-                        ny = (float)SCREEN_H;
-                    }
-                    img_center_x = nx;
-                    img_center_y = ny;
                 }
-            }
 
-            single_x = x;
-            single_y = y;
-            single_down = RT_TRUE;
-            drag_mode = mode;
+                single_x = x;
+                single_y = y;
+            }
 
             if (gesture_started)
             {
@@ -495,6 +528,9 @@ static void gesture_loop(void)
         else
         {
             single_down = RT_FALSE;
+            drag_mode = 0;
+            mod_acc_x = 0.0f;
+            mod_acc_y = 0.0f;
 
             if (gesture_started)
             {
@@ -567,7 +603,7 @@ int main(int argc, char *argv[])
     uint8_t pixel_align = 1;
 
     rt_kprintf("EPIC picture transform demo (render list mode, single-touch panel)\n");
-    rt_kprintf("No key + drag: move | KEY1 + up/down: rotate (up=CCW, down=CW) | KEY2 + up/down: zoom (up=in, down=out)\n");
+    rt_kprintf("No key + drag: move | KEY2 + left/right: rotate (right=CW, left=CCW) | KEY2 + up/down: zoom (up=in, down=out)\n");
 
     lcd_dev = open_lcd(&pixel_align, RENDER_BUF_CF);
     if (lcd_dev == RT_NULL)
