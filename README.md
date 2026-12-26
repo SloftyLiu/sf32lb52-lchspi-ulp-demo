@@ -85,6 +85,16 @@ SDK 的通用 `"touch"` 设备只向上层给一个 `struct touch_message`（`x/
   - 当前静态 RAM：`389,128 / 523,264` 字节；
   - 运行堆总量约 134 KB（`free` 显示 `total 134044, used 11480`）。
 - 刷新最小间隔 20 ms
+- 串口每秒打印一行性能统计：
+
+  ```
+  perf: fps=28.5 cpu=4.8%
+  ```
+
+  - `fps`：最近 1 秒内实际完成的 `render_image()` 帧数；没有触摸操作时为 `0.0`；
+  - `cpu`：`cpu_get_usage()` 返回的整机 CPU 占用率（约 2 秒统计窗口）；
+  - GPU 和 LCD DMA 的工作不算在 CPU 时间里，所以旋转时 FPS 上去了、CPU 占比仍可能不高；
+  - CPU 统计由 `CONFIG_USING_CPU_USAGE_PROFILER=y` 开启，也可以在串口输入 `cpu` 手动查看。
 
 ## 5. 编译与烧录
 
@@ -105,6 +115,7 @@ build_sf32lb52-lchspi-ulp_hcpu\uart_download.bat
 ```
 CONFIG_DRV_EPIC_NEW_API=y          # render list mode
 CONFIG_BSP_USING_LCD_FRAMEBUFFER=y # lcd.c 分块回刷
+CONFIG_USING_CPU_USAGE_PROFILER=y  # cpu_get_usage() 的 CPU 统计
 # CONFIG_ROTATE_BUF_IN_SRAM is not set  # 整图已常驻 SRAM，不需要条带旋转缓冲
 CONFIG_BSP_USING_LCD=y
 CONFIG_LCD_USING_TFT_CO5300=y
@@ -113,7 +124,7 @@ CONFIG_BSP_USING_KEY1=y
 CONFIG_BSP_USING_KEY2=y
 ```
 
-这几项中 `CONFIG_DRV_EPIC_NEW_API`、`CONFIG_BSP_USING_LCD_FRAMEBUFFER` 写在 `project/proj.conf` 里；`CONFIG_ROTATE_BUF_IN_SRAM` 保持关闭。
+这几项中 `CONFIG_DRV_EPIC_NEW_API`、`CONFIG_BSP_USING_LCD_FRAMEBUFFER`、`CONFIG_USING_CPU_USAGE_PROFILER` 写在 `project/proj.conf` 里；`CONFIG_ROTATE_BUF_IN_SRAM` 保持关闭。
 
 ## 6. 文件说明
 

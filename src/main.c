@@ -15,6 +15,7 @@
 #include "mem_section.h"
 #include "ft6146_mt.h"
 #include "doge_image.h"
+#include "cpu_usage_profiler.h"
 
 #define SCREEN_W                LCD_HOR_RES_MAX
 #define SCREEN_H                LCD_VER_RES_MAX
@@ -29,6 +30,7 @@
 #define PI_F                    3.14159265358979323846f
 #define ROTATE_DEG_PER_PX       0.3f
 #define ZOOM_PER_PX             0.004f
+#define PERF_PRINT_PERIOD_MS    1000
 
 /*
  * EPIC render list mode works on tiles; the driver renders one strip of the
@@ -295,12 +297,15 @@ static void gesture_loop(void)
     rt_uint16_t single_x = 0;
     rt_uint16_t single_y = 0;
     int drag_mode = 0;
+    uint32_t perf_frames = 0;
+    rt_tick_t perf_last_ms;
     struct key_state key1;
     struct key_state key2;
 
     key_init(&key1, BSP_KEY1_PIN, BSP_KEY1_ACTIVE_HIGH);
     key_init(&key2, BSP_KEY2_PIN, BSP_KEY2_ACTIVE_HIGH);
     last_render_ms = rt_tick_get_millisecond();
+    perf_last_ms = last_render_ms;
 
     while (1)
     {
@@ -495,7 +500,37 @@ static void gesture_loop(void)
                 rendered_zoom = img_zoom;
                 rendered_angle = img_angle;
                 last_render_ms = rt_tick_get_millisecond();
+                perf_frames++;
                 dirty = RT_FALSE;
+            }
+        }
+
+        {
+            rt_tick_t now = rt_tick_get_millisecond();
+
+            if ((now - perf_last_ms) >= PERF_PRINT_PERIOD_MS)
+            {
+                uint32_t elapsed = now - perf_last_ms;
+                uint32_t fps_x10 = (perf_frames * 10000u + elapsed / 2u) / elapsed;
+                int fps_int = (int)(fps_x10 / 10u);
+                int fps_dec = (int)(fps_x10 % 10u);
+                float cpu = cpu_get_usage();
+
+                if (cpu < 0.0f)
+                {
+                    rt_kprintf("perf: fps=%d.%d cpu=--\n", fps_int, fps_dec);
+                }
+                else
+                {
+                    uint32_t cpu_x10 = (uint32_t)(cpu * 10.0f + 0.5f);
+
+                    rt_kprintf("perf: fps=%d.%d cpu=%d.%d%%\n",
+                               fps_int, fps_dec,
+                               (int)(cpu_x10 / 10u), (int)(cpu_x10 % 10u));
+                }
+
+                perf_frames = 0;
+                perf_last_ms = now;
             }
         }
 
