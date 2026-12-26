@@ -23,6 +23,12 @@ struct ft6146_point
 rt_err_t ft6146_mt_init(void);
 
 /*
+ * Take (and clear) the pending falling-edge interrupt flag from the
+ * FT6146 INT pin.
+ */
+int ft6146_mt_irq_take(void);
+
+/*
  * Poll the controller and fill points[FT6146_MT_MAX_POINTS].
  * Slots are indexed by finger id (0/1); inactive fingers have active == 0.
  *

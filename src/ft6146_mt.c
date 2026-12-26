@@ -45,9 +45,28 @@
 #define FT6146_MT_DEBUG         0
 #endif
 
+#ifndef TOUCH_IRQ_PIN
+#define TOUCH_IRQ_PIN           41
+#endif
+
 static struct rt_i2c_bus_device *mt_bus = RT_NULL;
 /* Finger id currently assigned to each output slot (-1 = unused). */
 static int8_t mt_slot_id[FT6146_MT_MAX_POINTS] = { -1, -1 };
+static volatile int mt_irq_flag;
+
+static void mt_irq_handler(void *arg)
+{
+    (void)arg;
+    mt_irq_flag = 1;
+}
+
+int ft6146_mt_irq_take(void)
+{
+    int pending = mt_irq_flag;
+
+    mt_irq_flag = 0;
+    return pending;
+}
 
 static rt_err_t mt_read_regs(rt_uint8_t reg, rt_uint8_t *buf, rt_uint16_t len)
 {
@@ -139,6 +158,16 @@ rt_err_t ft6146_mt_init(void)
 
     /* Power up and reset the controller the same way the SDK driver does. */
     BSP_TP_PowerUp();
+
+    /*
+     * The Huangshan board has no external pull-ups on the touch I2C/INT
+     * lines. The generic ULP board pinmux leaves them PIN_NOPULL, which
+     * makes 400 kHz I2C reads occasionally NACK. Use the internal pull-ups
+     * (the open-vela Huangshan bring-up does the same).
+     */
+    HAL_PIN_Set(PAD_PA33, I2C1_SDA, PIN_PULLUP, 1);
+    HAL_PIN_Set(PAD_PA37, I2C1_SCL, PIN_PULLUP, 1);
+
     BSP_TP_Reset(0);
     rt_thread_mdelay(10);
     BSP_TP_Reset(1);
@@ -162,6 +191,18 @@ rt_err_t ft6146_mt_init(void)
         rt_kprintf("ft6146_mt: id=0x%02x%02x fw=0x%02x vendor=0x%02x\n",
                    id_h, id_l, fw, vendor);
     }
+
+    /*
+     * Do not poll the FT6146 continuously while nobody is touching it:
+     * the chip does not always ACK I2C during its internal scan/update,
+     * which produces "i2c_errcode=4" (ACK failure) and a bus reset.
+     * Use the INT pin to start reading only when a touch begins, then poll
+     * until all fingers are released.
+     */
+    mt_irq_flag = 0;
+    rt_pin_mode(TOUCH_IRQ_PIN, PIN_MODE_INPUT_PULLUP);
+    rt_pin_attach_irq(TOUCH_IRQ_PIN, PIN_IRQ_MODE_FALLING, mt_irq_handler, RT_NULL);
+    rt_pin_irq_enable(TOUCH_IRQ_PIN, PIN_IRQ_ENABLE);
 
     return RT_EOK;
 }

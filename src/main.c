@@ -25,7 +25,7 @@
 
 #define ZOOM_MIN                0.5f
 #define ZOOM_MAX                3.0f
-#define TOUCH_POLL_MS           8
+#define TOUCH_POLL_MS           10
 #define RENDER_MIN_INTERVAL_MS  20
 #define PI_F                    3.14159265358979323846f
 #define ROTATE_DEG_PER_PX       0.3f
@@ -46,7 +46,7 @@
 ALIGN(64) static uint8_t render_buffer[RENDER_BUF_BYTES * 2];
 
 /* Keep the whole RGB565 source image in internal SRAM: rotating it from
-   flash causes random XIP reads, which is much slower. */
+   flash/PSRAM causes random external-memory reads, which is much slower. */
 #define IMAGE_BYTES             (IMAGE_W * IMAGE_H * 2)
 ALIGN(64) static uint8_t doge_sram[IMAGE_BYTES];
 
@@ -293,6 +293,7 @@ static void gesture_loop(void)
     rt_bool_t prev_both = RT_FALSE;
     rt_bool_t gesture_started = RT_FALSE;
     rt_bool_t dirty = RT_FALSE;
+    rt_bool_t touch_active = RT_FALSE;
     rt_bool_t single_down = RT_FALSE;
     rt_uint16_t single_x = 0;
     rt_uint16_t single_y = 0;
@@ -309,7 +310,30 @@ static void gesture_loop(void)
 
     while (1)
     {
-        int count = ft6146_mt_read(cur);
+        int count = 0;
+
+        /* Read the touch chip only while it is being touched. Continuous
+           idle polling occasionally hits an FT6146 I2C NACK and makes the
+           I2C driver log a bus reset. */
+        if (ft6146_mt_irq_take()
+                || rt_pin_read(TOUCH_IRQ_PIN) == PIN_LOW)
+        {
+            touch_active = RT_TRUE;
+        }
+
+        if (touch_active)
+        {
+            count = ft6146_mt_read(cur);
+            if (count == 0)
+            {
+                touch_active = RT_FALSE;
+            }
+            else if (count < 0)
+            {
+                /* The SDK I2C driver already resets the bus; retry. */
+                count = 0;
+            }
+        }
 
         key_update(&key1);
         key_update(&key2);

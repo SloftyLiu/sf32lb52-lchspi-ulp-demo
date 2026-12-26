@@ -43,17 +43,24 @@
 
 ## 3. 触摸读取
 
-SDK 的通用 `"touch"` 设备只向上层给一个 `struct touch_message`（`x/y/event`，没有触点 ID），不满足多触点需求。因此本工程**不打开 `"touch"` 设备**，直接通过 I2C1 轮询 FT6146：
+SDK 的通用 `"touch"` 设备只向上层给一个 `struct touch_message`（`x/y/event`，没有触点 ID），不满足多触点需求。因此本工程**不打开 `"touch"` 设备**，自行通过 I2C1 读取 FT6146：
 
 - 器件地址：`0x38`
 - 从 `0x01` 读 14 字节：`GEST_ID(0x01)`、`TD_STATUS(0x02)`、最多两个 6 字节触点记录
 - `TD_STATUS[3:0]` 是触点数；每个触点的 `event` 在 `XH[7:6]`，`id` 在 `YH[7:4]`
 - 支持按 ID 跟踪两个触点（当前黄山派屏只会返回 `n=1`）
 
+**只有触摸时才读 I2C**：
+
+- PA41（INT）配置为输入上拉，并挂下降沿中断；
+- 空闲时不做 I2C 访问；手指按下触发中断后，主循环才开始每 10 ms 读一次 FT6146，直到松手（读到 `n=0`）停止；
+- 之前无论是否触摸都每 8 ms 轮询，FT6146 在内部扫描/更新时偶尔不 ACK，SDK 的 I2C 驱动就会打印 `i2c_errcode=4`（`HAL_I2C_ERROR_AF`，ACK failure）并执行 `reset and send 9 clks`；改成 INT 门控后空闲阶段不再有这类报错。
+
 引脚/复位时序：
 
 - `BSP_TP_PowerUp()` 后拉低复位 10 ms，再拉高并延时 100 ms
-- I2C 400 kHz
+- I2C 400 kHz，触摸期间轮询周期 10 ms
+- 黄山派没有外部上拉，SDK 通用 ULP 板级把 PA33/PA37/PA41 配成了 `PIN_NOPULL`；本工程初始化时把它们改为内部上拉（I2C1 SDA/SCL 和 INT）
 - 上电后读取芯片 ID 和固件版本并打印
 
 如果触摸方向与屏幕方向不一致，修改 [`ft6146_mt.c`](src/ft6146_mt.c) 顶部的宏：
@@ -81,9 +88,10 @@ SDK 的通用 `"touch"` 设备只向上层给一个 `struct touch_message`（`x/
   - `EPIC_MSG_RENDER_DRAW` 提交后，EPIC 分条渲染，`partial_done_cb` 每完成一条就调用 `lcd_flush()` 刷到屏幕，最后通过信号量等待整帧完成；
   - LCD 分块回刷由 `src/lcd.c` 完成，需要 `CONFIG_BSP_USING_LCD_FRAMEBUFFER=y`。
 - 不再使用整屏 framebuffer；图片数据仍为 RGB565，输出分块为 RGB888。
-- 旋转性能：整张 300×264 RGB565 图片（158,400 字节）在启动时从 Flash 拷贝到内部 SRAM（64 字节对齐），图片图层的 `data` 指向该 SRAM 缓冲；旋转时不再从 Flash 随机取图。`CONFIG_ROTATE_BUF_IN_SRAM` 已关闭，因为源图不在 Flash 后，EPIC 驱动会自动跳过“条带拷到 SRAM”的路径。
-  - 当前静态 RAM：`389,128 / 523,264` 字节；
-  - 运行堆总量约 134 KB（`free` 显示 `total 134044, used 11480`）。
+- 图片存放：整张 300×264 RGB565 图片（158,400 字节）在启动时从 Flash 拷贝一次到内部 SRAM（64 字节对齐），图片图层的 `data` 指向 SRAM 缓冲；`CONFIG_ROTATE_BUF_IN_SRAM` 保持关闭，因为源图已在 SRAM 中，不需要条带旋转缓冲。
+  - 之前试过把图片放 PSRAM：直接旋转明显变卡；PSRAM + 32KB 旋转缓冲接近 SRAM 版，但每帧多一次 CPU 拷贝。当前按需求改回整图常驻 SRAM。
+  - 当前静态 RAM：`390,156 / 523,264` 字节；
+  - 运行堆：`free` 显示 `total 133016, used 11480`。
 - 刷新最小间隔 20 ms
 - 串口每秒打印一行性能统计：
 
@@ -132,7 +140,7 @@ CONFIG_BSP_USING_KEY2=y
 | --- | --- |
 | `src/main.c` | render list 构建/提交、EPIC 图层变换、单指拖动、按键处理（保留双指分支） |
 | `src/lcd.c` | LCD 分块回刷（`open_lcd` / `lcd_flush` / `wait_lcd_flush_done`） |
-| `src/ft6146_mt.c/.h` | FT6146 轮询读取（最多两点，按 ID 跟踪） |
+| `src/ft6146_mt.c/.h` | FT6146 INT 门控读取、上拉配置（最多两点，按 ID 跟踪） |
 | `src/doge_image.h` | 300×264 RGB565 图片数据 |
 | `assets/doge.png` | 原始图片 |
 | `tools/gen_image.py` | PNG → RGB565 C 数组 |
