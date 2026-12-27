@@ -33,6 +33,7 @@
 #define ZOOM_PER_PX             0.004f
 #define ROTATE_3D_DEG_PER_PX    0.5f
 #define VIEW_Y_PER_PX           1.0f
+#define PAGE_SLIDE_DURATION_MS  300
 #define CAROUSEL_COUNT          6
 #define CAROUSEL_ANGLE_STEP     60.0f
 #define CAROUSEL_IMAGE_W        DANCER_CAROUSEL_IMAGE_WIDTH
@@ -69,6 +70,8 @@ ALIGN(64) static uint8_t carousel_sram[CAROUSEL_SRC_BYTES];
 #define CAROUSEL_FB_BYTES       (SCREEN_W * SCREEN_H * 3)
 L2_NON_RET_BSS_SECT_BEGIN(carousel_fb_sect)
 L2_NON_RET_BSS_SECT(carousel_fb_sect, ALIGN(64) static uint8_t carousel_fb[CAROUSEL_FB_BYTES]);
+L2_NON_RET_BSS_SECT(carousel_fb_sect, ALIGN(64) static uint8_t page_next_fb[CAROUSEL_FB_BYTES]);
+L2_NON_RET_BSS_SECT(carousel_fb_sect, ALIGN(64) static uint8_t page_slide_fb[CAROUSEL_FB_BYTES]);
 L2_NON_RET_BSS_SECT_END
 
 extern rt_device_t open_lcd(uint8_t *pixel_align, uint16_t framebuffer_color_format);
@@ -107,6 +110,18 @@ static int image_mode = 0;
 static float dancer_angle = 0.0f;     /* carousel base rotation */
 static float dancer_view_y = 80.0f; /* shared 3D viewpoint above the ring */
 
+static void reset_page_states(void)
+{
+    img_center_x = SCREEN_W / 2.0f;
+    img_center_y = SCREEN_H / 2.0f;
+    img_zoom = 1.0f;
+    img_angle = 0.0f;
+    dancer_angle = 0.0f;
+    dancer_view_y = 80.0f;
+}
+
+static void switch_image_mode(int new_mode);
+
 static float normalize_angle_deg(float a)
 {
     while (a > 180.0f)
@@ -130,7 +145,7 @@ static void render_buf_done_cb(drv_epic_render_list_t rl, EPIC_LayerConfigTypeDe
     rt_sem_release(&render_done_sema);
 }
 
-static void render_image(void)
+static void render_page_to_buf(uint8_t *fb)
 {
     drv_epic_render_buf render_buf;
     drv_epic_render_list_t rl;
@@ -143,7 +158,7 @@ static void render_image(void)
 
     /* Full-screen destination in PSRAM, shared by doge and the carousel. */
     render_buf.cf = EPIC_COLOR_RGB888;
-    render_buf.data = (uint8_t *)carousel_fb;
+    render_buf.data = fb;
     render_buf.area = screen_area;
 
     rl = drv_epic_alloc_render_list(&render_buf, &ow_area);
@@ -300,20 +315,172 @@ static void render_image(void)
     /* The GPU wrote through the data cache; invalidate before the CPU/DMA
        reads the full frame back. */
     SCB_InvalidateDCache();
+}
+
+static void display_frame(const uint8_t *fb)
+{
+    EPIC_LayerConfigTypeDef fb_layer;
+
+    HAL_EPIC_LayerConfigInit(&fb_layer);
+    fb_layer.data = (uint8_t *)fb;
+    fb_layer.color_mode = EPIC_COLOR_RGB888;
+    fb_layer.width = SCREEN_W;
+    fb_layer.height = SCREEN_H;
+    fb_layer.total_width = SCREEN_W;
+    fb_layer.x_offset = 0;
+    fb_layer.y_offset = 0;
+    fb_layer.data_size = CAROUSEL_FB_BYTES;
+    lcd_flush(lcd_dev, &fb_layer, 1);
+    wait_lcd_flush_done();
+}
+
+static void render_image(void)
+{
+    render_page_to_buf(carousel_fb);
+    display_frame(carousel_fb);
+}
+
+static void add_slide_image(drv_epic_render_buf *render_buf, uint8_t *fb,
+                            int16_t x_offset)
+{
+    drv_epic_operation *o = drv_epic_alloc_op(render_buf);
+    EPIC_LayerConfigTypeDef *img;
+
+    RT_ASSERT(o != NULL);
+    o->op = DRV_EPIC_DRAW_IMAGE;
+    o->clip_area = screen_area;
+    HAL_EPIC_LayerConfigInit(&o->mask);
+    o->desc.blend.use_dest_as_bg = EPIC_BLEND_MODE_NORMAL;
+
+    img = &o->desc.blend.layer;
+    HAL_EPIC_LayerConfigInit(img);
+    img->data = fb;
+    img->color_mode = EPIC_COLOR_RGB888;
+    img->width = SCREEN_W;
+    img->height = SCREEN_H;
+    img->total_width = SCREEN_W;
+    img->x_offset = x_offset;
+    img->y_offset = 0;
+    img->data_size = CAROUSEL_FB_BYTES;
+    img->color_en = false;
+    img->alpha = 255;
+    img->ax_mode = ALPHA_BLEND_RGBCOLOR;
+    img->transform_cfg.scale_x = EPIC_INPUT_SCALE_NONE;
+    img->transform_cfg.scale_y = EPIC_INPUT_SCALE_NONE;
+    drv_epic_commit_op(o);
+}
+
+static void render_slide_frame(int old_mode, int offset)
+{
+    drv_epic_render_buf render_buf;
+    drv_epic_render_list_t rl;
+    EPIC_AreaTypeDef ow_area;
+    EPIC_MsgTypeDef msg;
+    int16_t old_x;
+    int16_t new_x;
+    rt_err_t err;
+
+    if (old_mode == 0)
     {
-        EPIC_LayerConfigTypeDef fb_layer;
-        HAL_EPIC_LayerConfigInit(&fb_layer);
-        fb_layer.data = (uint8_t *)carousel_fb;
-        fb_layer.color_mode = EPIC_COLOR_RGB888;
-        fb_layer.width = SCREEN_W;
-        fb_layer.height = SCREEN_H;
-        fb_layer.total_width = SCREEN_W;
-        fb_layer.x_offset = 0;
-        fb_layer.y_offset = 0;
-        fb_layer.data_size = CAROUSEL_FB_BYTES;
-        lcd_flush(lcd_dev, &fb_layer, 1);
-        wait_lcd_flush_done();
+        /* doge -> dancer: old page left, new page in from the right. */
+        old_x = (int16_t)-offset;
+        new_x = (int16_t)(SCREEN_W - offset);
     }
+    else
+    {
+        /* dancer -> doge: new page in from the left, old page right. */
+        old_x = (int16_t)offset;
+        new_x = (int16_t)(offset - SCREEN_W);
+    }
+
+    render_buf.cf = EPIC_COLOR_RGB888;
+    render_buf.data = page_slide_fb;
+    render_buf.area = screen_area;
+    rl = drv_epic_alloc_render_list(&render_buf, &ow_area);
+    RT_ASSERT(rl != NULL);
+    (void)ow_area;
+
+    /* The two opaque images exactly cover the screen. Skip the image that is
+       completely outside at the first/last frame. */
+    if (offset < SCREEN_W)
+    {
+        add_slide_image(&render_buf, carousel_fb, old_x);
+    }
+    if (offset > 0)
+    {
+        add_slide_image(&render_buf, page_next_fb, new_x);
+    }
+
+    rt_memset(&msg, 0, sizeof(msg));
+    msg.id = EPIC_MSG_RENDER_TO_BUF;
+    msg.render_list = rl;
+    msg.content.r2b.dst_area = screen_area;
+    msg.content.r2b.done_cb = render_buf_done_cb;
+    msg.content.r2b.usr_data = RT_NULL;
+    drv_epic_render_msg_commit(&msg);
+
+    err = rt_sem_take(&render_done_sema, rt_tick_from_millisecond(10000));
+    RT_ASSERT(RT_EOK == err);
+    SCB_InvalidateDCache();
+}
+
+static void switch_image_mode(int new_mode)
+{
+    int old_mode = image_mode;
+    int last_offset = -1;
+    rt_tick_t start_ms;
+
+    if (old_mode == new_mode)
+    {
+        return;
+    }
+
+    /* Preserve the current page as the animation's outgoing frame. */
+    render_page_to_buf(carousel_fb);
+
+    /* The incoming page is rendered in its default state before sliding in. */
+    image_mode = new_mode;
+    reset_page_states();
+    render_page_to_buf(page_next_fb);
+
+    start_ms = rt_tick_get_millisecond();
+    while (last_offset < SCREEN_W)
+    {
+        rt_tick_t elapsed = rt_tick_get_millisecond() - start_ms;
+        int offset;
+
+        if (elapsed >= PAGE_SLIDE_DURATION_MS)
+        {
+            offset = SCREEN_W;
+        }
+        else
+        {
+            offset = (int)(elapsed * SCREEN_W / PAGE_SLIDE_DURATION_MS);
+        }
+
+        if (offset != last_offset)
+        {
+            render_slide_frame(old_mode, offset);
+            display_frame(page_slide_fb);
+            last_offset = offset;
+        }
+        else
+        {
+            rt_thread_mdelay(2);
+        }
+    }
+
+    /* Keep the normal renderer's current framebuffer in sync with the LCD. */
+    rt_memcpy(carousel_fb, page_next_fb, CAROUSEL_FB_BYTES);
+    rendered_center_x = img_center_x;
+    rendered_center_y = img_center_y;
+    rendered_zoom = img_zoom;
+    rendered_angle = img_angle;
+    rendered_dancer_angle = dancer_angle;
+    rendered_dancer_view_y = dancer_view_y;
+    last_render_ms = rt_tick_get_millisecond();
+    rt_kprintf("image: %s (slide done, state reset)\n",
+               image_mode ? "dancer (3D)" : "doge (2D)");
 }
 
 static float angle_delta_deg(float a, float b)
@@ -492,13 +659,12 @@ static void gesture_loop(void)
 
         if (key1.stable && !key1_last)
         {
-            image_mode = !image_mode;
+            switch_image_mode(!image_mode);
             single_down = RT_FALSE;
             drag_mode = 0;
             mod_acc_x = 0.0f;
             mod_acc_y = 0.0f;
-            dirty = RT_TRUE;
-            rt_kprintf("image: %s\n", image_mode ? "dancer (3D)" : "doge (2D)");
+            dirty = RT_FALSE;
         }
         key1_last = key1.stable;
 
@@ -818,7 +984,8 @@ int main(int argc, char *argv[])
     uint8_t pixel_align = 1;
 
     rt_kprintf("EPIC picture transform demo (render list mode, single-touch panel)\n");
-    rt_kprintf("KEY1: switch image | doge: drag=move, KEY2 left/right=rotate, KEY2 up/down=zoom\n");
+    rt_kprintf("KEY1: animated slide switch; page states reset after switching\n");
+    rt_kprintf("doge: drag=move, KEY2 left/right=rotate, KEY2 up/down=zoom\n");
     rt_kprintf("dancer: 6-card ring, left/right = rotate, up/down = viewpoint\n");
 
     lcd_dev = open_lcd(&pixel_align, RENDER_BUF_CF);
