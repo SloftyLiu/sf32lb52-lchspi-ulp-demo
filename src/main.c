@@ -18,6 +18,8 @@
 #include "dancer_carousel_image.h"
 #include "cpu_usage_profiler.h"
 #include "audio_wave.h"
+#include "audio_tuner.h"
+#include "tuner_gfx.h"
 
 #define SCREEN_W                LCD_HOR_RES_MAX
 #define SCREEN_H                LCD_VER_RES_MAX
@@ -63,6 +65,12 @@
 #define AUDIO_LEVEL_X1          (SCREEN_W - 25)
 #define AUDIO_LEVEL_Y0          406
 #define AUDIO_LEVEL_Y1          419
+#define TUNER_ANALYSIS_INTERVAL_MS 100
+#define TUNER_GFX_Y             0
+#define TUNER_METER_X0          40
+#define TUNER_METER_X1          350
+#define TUNER_METER_CENTER_X    195
+#define TUNER_METER_Y           360
 
 /* Both doge and the dancer carousel render into the full-frame PSRAM buffer. */
 #define RENDER_BUF_CF           RTGRAPHIC_PIXEL_FORMAT_RGB888
@@ -127,6 +135,8 @@ static int16_t audio_pcm[AUDIO_WAVE_WINDOW_SAMPLES];
 static float audio_gain = 1.0f;
 static float audio_level;
 static float audio_peak_level;
+static rt_bool_t tuner_text_dirty = RT_TRUE;
+static rt_tick_t last_tuner_analysis_ms;
 
 static const char *image_mode_name(int mode)
 {
@@ -146,7 +156,10 @@ static void reset_page_states(void)
     audio_gain = 1.0f;
     audio_level = 0.0f;
     audio_peak_level = 0.0f;
+    tuner_text_dirty = RT_TRUE;
+    last_tuner_analysis_ms = 0;
     audio_wave_reset();
+    audio_tuner_reset();
 }
 
 static void switch_image_mode(int new_mode);
@@ -197,6 +210,38 @@ static void add_fill_rect(drv_epic_render_buf *render_buf,
     o->desc.fill.g = g;
     o->desc.fill.b = b;
     o->desc.fill.opa = 255;
+    drv_epic_commit_op(o);
+}
+
+static void add_tuner_gfx_image(drv_epic_render_buf *render_buf)
+{
+    drv_epic_operation *o = drv_epic_alloc_op(render_buf);
+    EPIC_LayerConfigTypeDef *img;
+
+    RT_ASSERT(o != NULL);
+    o->op = DRV_EPIC_DRAW_IMAGE;
+    o->clip_area.x0 = 0;
+    o->clip_area.y0 = TUNER_GFX_Y;
+    o->clip_area.x1 = TUNER_GFX_WIDTH - 1;
+    o->clip_area.y1 = TUNER_GFX_Y + TUNER_GFX_HEIGHT - 1;
+    HAL_EPIC_LayerConfigInit(&o->mask);
+    o->desc.blend.use_dest_as_bg = EPIC_BLEND_MODE_NORMAL;
+
+    img = &o->desc.blend.layer;
+    HAL_EPIC_LayerConfigInit(img);
+    img->data = (uint8_t *)tuner_gfx_frame();
+    img->color_mode = EPIC_COLOR_RGB888;
+    img->width = TUNER_GFX_WIDTH;
+    img->height = TUNER_GFX_HEIGHT;
+    img->total_width = TUNER_GFX_WIDTH;
+    img->x_offset = 0;
+    img->y_offset = TUNER_GFX_Y;
+    img->data_size = TUNER_GFX_BYTES;
+    img->color_en = false;
+    img->alpha = 255;
+    img->ax_mode = ALPHA_BLEND_RGBCOLOR;
+    img->transform_cfg.scale_x = EPIC_INPUT_SCALE_NONE;
+    img->transform_cfg.scale_y = EPIC_INPUT_SCALE_NONE;
     drv_epic_commit_op(o);
 }
 
@@ -355,6 +400,14 @@ static void render_page_to_buf(uint8_t *fb)
         int i;
         int col;
 
+        if (tuner_text_dirty)
+        {
+            tuner_gfx_update(audio_tuner_get());
+            SCB_CleanDCache();
+            tuner_text_dirty = RT_FALSE;
+        }
+        add_tuner_gfx_image(&render_buf);
+
         have_samples = audio_wave_get_recent(audio_pcm, AUDIO_WAVE_WINDOW_SAMPLES);
         if (have_samples)
         {
@@ -439,6 +492,48 @@ static void render_page_to_buf(uint8_t *fb)
 
             add_fill_rect(&render_buf, x0, top, x0 + 2, bottom,
                           0, 220, 180);
+        }
+
+        /* ±50-cent tuner scale, with a green ±5-cent in-tune window. */
+        add_fill_rect(&render_buf, TUNER_METER_X0, TUNER_METER_Y,
+                      TUNER_METER_X1, TUNER_METER_Y + 2, 0, 45, 45);
+        add_fill_rect(&render_buf, TUNER_METER_CENTER_X - 15, TUNER_METER_Y - 2,
+                      TUNER_METER_CENTER_X + 15, TUNER_METER_Y + 4, 0, 70, 40);
+        add_fill_rect(&render_buf, TUNER_METER_X0, TUNER_METER_Y - 5,
+                      TUNER_METER_X0 + 1, TUNER_METER_Y + 7, 0, 100, 100);
+        add_fill_rect(&render_buf, TUNER_METER_CENTER_X - 77, TUNER_METER_Y - 3,
+                      TUNER_METER_CENTER_X - 76, TUNER_METER_Y + 5, 0, 80, 80);
+        add_fill_rect(&render_buf, TUNER_METER_CENTER_X, TUNER_METER_Y - 7,
+                      TUNER_METER_CENTER_X + 1, TUNER_METER_Y + 9, 0, 180, 100);
+        add_fill_rect(&render_buf, TUNER_METER_CENTER_X + 76, TUNER_METER_Y - 3,
+                      TUNER_METER_CENTER_X + 77, TUNER_METER_Y + 5, 0, 80, 80);
+        add_fill_rect(&render_buf, TUNER_METER_X1 - 1, TUNER_METER_Y - 5,
+                      TUNER_METER_X1, TUNER_METER_Y + 7, 0, 100, 100);
+
+        if (audio_tuner_get()->valid)
+        {
+            float cents = audio_tuner_get()->cents;
+            int marker_x;
+
+            if (cents > 50.0f) cents = 50.0f;
+            if (cents < -50.0f) cents = -50.0f;
+            marker_x = TUNER_METER_CENTER_X
+                       + (int)(cents * (TUNER_METER_X1 - TUNER_METER_CENTER_X) / 50.0f);
+            if (fabsf(cents) <= AUDIO_TUNER_IN_TUNE_CENTS)
+            {
+                add_fill_rect(&render_buf, marker_x - 2, TUNER_METER_Y - 12,
+                              marker_x + 2, TUNER_METER_Y + 14, 0, 255, 120);
+            }
+            else if (cents > 0.0f)
+            {
+                add_fill_rect(&render_buf, marker_x - 2, TUNER_METER_Y - 12,
+                              marker_x + 2, TUNER_METER_Y + 14, 255, 130, 20);
+            }
+            else
+            {
+                add_fill_rect(&render_buf, marker_x - 2, TUNER_METER_Y - 12,
+                              marker_x + 2, TUNER_METER_Y + 14, 20, 170, 255);
+            }
         }
 
         level = sqrtf((float)sum_sq / AUDIO_WAVE_WINDOW_SAMPLES)
@@ -1133,6 +1228,16 @@ static void gesture_loop(void)
         }
 
         if (image_mode == AUDIO_PAGE_MODE
+                && (rt_tick_get_millisecond() - last_tuner_analysis_ms)
+                >= TUNER_ANALYSIS_INTERVAL_MS)
+        {
+            last_tuner_analysis_ms = rt_tick_get_millisecond();
+            audio_tuner_update();
+            tuner_text_dirty = RT_TRUE;
+            dirty = RT_TRUE;
+        }
+
+        if (image_mode == AUDIO_PAGE_MODE
                 && (rt_tick_get_millisecond() - last_render_ms) >= AUDIO_RENDER_INTERVAL_MS)
         {
             dirty = RT_TRUE;
@@ -1200,7 +1305,7 @@ int main(int argc, char *argv[])
     rt_kprintf("KEY1: slide doge -> dancer -> audio waveform -> doge; states reset\n");
     rt_kprintf("doge: drag=move, KEY2 left/right=rotate, KEY2 up/down=zoom\n");
     rt_kprintf("dancer: 6-card ring, left/right = rotate, up/down = viewpoint\n");
-    rt_kprintf("audio: 96-column live microphone waveform and RMS level\n");
+    rt_kprintf("audio: live waveform, RMS and A4=440Hz tuner (65-1000Hz)\n");
 
     lcd_dev = open_lcd(&pixel_align, RENDER_BUF_CF);
     if (lcd_dev == RT_NULL)

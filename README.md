@@ -1,4 +1,4 @@
-# 三页演示：2D 变换 + 六卡 3D 圆环 + 麦克风波形（EPIC GPU render list mode）
+# 三页演示：2D 变换 + 六卡 3D 圆环 + 麦克风波形/调音器（EPIC GPU render list mode）
 
 源码路径：`gpu/touch_transform`
 
@@ -34,6 +34,8 @@
   - 进入页面后自动打开板载麦克风，离开时关闭；
   - 以 96 列青色竖线显示最近 32 ms 的 PCM 最小/最大包络，底部显示平滑 RMS 音量条和峰值保持标记；
   - 包含直流去除、自动增益、噪声门限和峰值衰减；右上角绿点表示正在采集，红点表示麦克风打开失败；
+  - 保留实时波形，同时提供以 A4=440 Hz 为基准的调音器：检测范围约 65～1000 Hz，每 100 ms 更新音名、八度、实测频率和音分偏差；
+  - 音分表范围为 ±50 cents，±5 cents 内显示绿色勾并视为准音；偏高显示橙色上箭头，偏低显示蓝色下箭头，无稳定音高时显示 `--`；
   - 页面只显示音频，不响应单指或双指变换。
 
 代码里仍保留“检测到 2 个触点就用双指相似变换”的分支，以后换用能同时上报两点的触摸屏时无需改渲染部分。
@@ -48,7 +50,7 @@
 | doge：按住 KEY2（PA43），上下拖动 | 缩放：上拖放大，下拖缩小 |
 | dancer：单指左右拖动 | 整个六卡圆环横向 3D 旋转 |
 | dancer：单指上下拖动 | 上下调整所有卡片共享的 3D 视点 |
-| audio：自动采集 | 96 列实时麦克风波形、RMS 音量条和峰值标记，触摸不改变页面状态 |
+| audio：自动采集 | 96 列实时麦克风波形、RMS 音量条和峰值标记，以及音名、频率和偏高/偏低指示；触摸不改变页面状态 |
 
 - doge 图按住 KEY2 开始拖动后，先移动约 3 个像素确定方向轴，本次拖动会锁定在该轴（左右旋转或上下缩放）；松手或松开 KEY2 后可重新选择。
 - dancer 图的左右拖动改变整个圆环的基准角度，上下拖动改共享竖直视点 `vp_y_offset`；两个方向可以同时叠加，KEY2 对 dancer 图不起作用。
@@ -119,13 +121,15 @@ SDK 的通用 `"touch"` 设备只向上层给一个 `struct touch_message`（`x/
   - **doge**、**dancer 六卡**和 **audio 波形**都使用 `EPIC_MSG_RENDER_TO_BUF` 一次性把整个 render list 渲染到 PSRAM 中的整屏缓冲 `carousel_fb`（390×450 RGB888，526,500 字节，放在 L2 non-retention 段），完成后 `SCB_InvalidateDCache()`，再整帧 `lcd_flush()`，等待 LCD 完成
   - KEY1 切页时先把当前页渲染到 `carousel_fb`，再把默认状态的目标页渲染到 `page_next_fb`，按约 300 ms 的进度逐帧由 GPU 合成到 `page_slide_fb` 并刷屏；三个页面统一向左循环切换。每个动画帧使用两次带 X 偏移和屏幕裁剪的 `DRV_EPIC_DRAW_IMAGE`，不再由 CPU 逐行复制像素；两个额外整屏缓冲共占用 1,053,000 字节 PSRAM，动画期间暂停触摸处理，结束后恢复正常交互
   - audio 页每次读取最近 512 个 PCM 采样（32 ms），去除窗口直流分量后映射为 96 列最小/最大包络；约 33 ms 刷新一次，每帧约 100 个 `DRV_EPIC_DRAW_FILL` 操作完成波形、中心线、RMS 音量条、峰值和采集状态绘制
+  - 调音器每 100 ms 取最近 1024 点 PCM，使用 512 点归一化自相关检测基频，滞后范围 16～246 点，对应约 65～1000 Hz；抛物线插值提高周期分辨率，再按十二平均律和 A4=440 Hz 换算音名及 cents。相关度或 RMS 不足时不输出新结果，短暂失败保留最近结果 300 ms
+  - 调音文字和方向符号先由 CPU 光栅化到 390×95 RGB888 PSRAM 图层，三排依次居中显示音分/方向、大号音名/八度和实测频率，排间保留间距；仅分析更新时重绘并清理 DCache，随后作为一次 GPU 图片操作合成，避免为每个文字像素创建 GPU 操作；音分表仍用 GPU 矩形绘制
   - 音频采集使用 `audio_server` 的 `AUDIO_TYPE_LOCAL_RECORD`，16 kHz、单声道、PCM16；回调只写 2048 采样（4 KB）的环形缓冲，显示侧通过序号一致性检查读取快照，不在回调中刷屏或打印日志
   - 三种页面每帧只有一次整帧 GPU 任务和一次整帧 LCD 回刷；不再使用内部 SRAM 的 56 行分条双缓冲，也删除了 `partial_done_cb` 分条刷屏路径
   - doge、dancer 和 audio 共用 `carousel_fb`；切页动画额外使用 `page_next_fb` 和 `page_slide_fb`。doge 源图仍在内部 SRAM，GPU 从 SRAM 读取源图
   - LCD 回刷由 `src/lcd.c` 完成，需要 `CONFIG_BSP_USING_LCD_FRAMEBUFFER=y`
 - 图片源数据都在内部 SRAM；`carousel_fb`、`page_next_fb` 和 `page_slide_fb` 三个整屏缓冲位于 PSRAM。`CONFIG_ROTATE_BUF_IN_SRAM` 保持关闭。
-  - 当前静态 RAM：`325,468 / 523,264` 字节（含图片、音频服务和 PCM 缓冲）
-  - 剩余内部 RAM：约 193 KB
+  - 当前静态 RAM：`328,548 / 523,264` 字节（含图片、音频服务、PCM 缓冲和调音器）
+  - 剩余内部 RAM：约 190 KB
 - 渲染节流：`RENDER_MIN_INTERVAL_MS = 20`，从**帧开始**计时（不是帧结束）。如果从帧结束计时，会在每帧渲染时间之外再等 20 ms，六卡模式会被明显拖慢。
 - 串口每秒打印一行性能统计：
 
@@ -181,6 +185,8 @@ CONFIG_BSP_USING_KEY2=y
 | --- | --- |
 | `src/main.c` | 三页 render list 构建/提交、doge 2D 变换、dancer 六卡 3D 圆环、audio 波形与 RMS 绘制、KEY1 GPU 滑动切页、KEY2 交互 |
 | `src/audio_wave.c/.h` | `audio_server` 麦克风打开/关闭、PCM 环形缓冲和一致性快照读取 |
+| `src/audio_tuner.c/.h` | 基频自相关检测、十二平均律音名与 A4=440 Hz 音分计算 |
+| `src/tuner_gfx.c/.h` | 调音器音名、频率、音分与方向符号的小型 RGB888 文字层 |
 | `src/lcd.c` | LCD 整帧回刷（`open_lcd` / `lcd_flush` / `wait_lcd_flush_done`） |
 | `src/ft6146_mt.c/.h` | FT6146 INT 门控读取、上拉配置（最多两点，按 ID 跟踪） |
 | `src/doge_image.h` | 300×264 RGB565 的 doge 图片数据 |
