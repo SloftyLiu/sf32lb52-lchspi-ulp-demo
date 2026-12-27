@@ -1,4 +1,4 @@
-# 图片缩放 / 移动 / 旋转（EPIC GPU render list mode）
+# 两张图片：2D 变换 + 六卡 3D 圆环（EPIC GPU render list mode）
 
 源码路径：`gpu/touch_transform`
 
@@ -18,11 +18,17 @@
 - 实测用手指双指操作时，寄存器 `TD_STATUS` 始终是 `1`，只有一个 `id=0` 的点；
 - 官方 openvela / PebbleOS 对这块屏也标注为 one contact。
 
-所以**无法用两个坐标点做连续的双指缩放/旋转**。本工程采用 KEY2 作为单指拖动的修饰键：
+所以**无法用两个坐标点做连续的双指缩放/旋转**。当前工程有两张图，交互方式不同：
 
-- **不按按键，单指拖动**：移动图片
-- **按住 KEY2，左右拖动**：旋转图片（右拖顺时针，左拖逆时针）
-- **按住 KEY2，上下拖动**：缩放图片（上拖放大，下拖缩小）
+- **KEY1 短按**：在 doge（2D）和 dancer（3D）两张图之间切换
+- **doge 图**：
+  - 不按按键，单指拖动：移动图片
+  - 按住 KEY2，左右拖动：旋转图片（右拖顺时针，左拖逆时针）
+  - 按住 KEY2，上下拖动：缩放图片（上拖放大，下拖缩小）
+- **dancer 图**：
+  - 显示 6 张相同图片，绕竖直轴等间隔（60°）排成 3D 圆环；
+  - 单指左右拖动：整个圆环横向 3D 旋转（不需要按住 KEY2）；
+  - 单指上下拖动：上下调整所有卡片共享的 3D 视点（`vp_y_offset`）；
 
 代码里仍保留“检测到 2 个触点就用双指相似变换”的分支，以后换用能同时上报两点的触摸屏时无需改渲染部分。
 
@@ -30,16 +36,23 @@
 
 | 操作 | 功能 |
 | --- | --- |
-| 不按按键，单指在屏幕上拖动 | 移动图片 |
-| 按住 KEY2（PA43），左右拖动 | 旋转：右拖顺时针，左拖逆时针 |
-| 按住 KEY2（PA43），上下拖动 | 缩放：上拖放大，下拖缩小 |
+| KEY1（PA34）短按 | 切换 doge（2D）/ dancer（3D） |
+| doge：不按按键，单指在屏幕上拖动 | 移动图片 |
+| doge：按住 KEY2（PA43），左右拖动 | 旋转：右拖顺时针，左拖逆时针 |
+| doge：按住 KEY2（PA43），上下拖动 | 缩放：上拖放大，下拖缩小 |
+| dancer：单指左右拖动 | 整个六卡圆环横向 3D 旋转 |
+| dancer：单指上下拖动 | 上下调整所有卡片共享的 3D 视点 |
 
-- 按住 KEY2 开始拖动后，先移动约 3 个像素确定方向轴，本次拖动会锁定在该轴（左右旋转或上下缩放）；松手或松开 KEY2 后可重新选择。
+- doge 图按住 KEY2 开始拖动后，先移动约 3 个像素确定方向轴，本次拖动会锁定在该轴（左右旋转或上下缩放）；松手或松开 KEY2 后可重新选择。
+- dancer 图的左右拖动改变整个圆环的基准角度，上下拖动改共享竖直视点 `vp_y_offset`；两个方向可以同时叠加，KEY2 对 dancer 图不起作用。
+- dancer 图松手后保持当前角度，不做吸附；拖动过程中卡片经过约 90° 时会短暂侧对屏幕，这是圆环透视的正常现象。
+- dancer 图的竖直视点限制在 `0`～`SCREEN_H` 之间，默认在圆环上方的 `80`（方便看到六张卡片的六边形轮廓）；可以上下拖动调整。
 - 缩放范围限制在 0.5×～3.0×，图片中心限制在屏幕范围内。
-- 旋转速度 / 缩放灵敏度由 `main.c` 中的 `ROTATE_DEG_PER_PX`（默认 0.3°/像素）和 `ZOOM_PER_PX`（默认 0.004）控制。
-- 按键只作为拖动修饰键，没有单独的短按/长按动作；拖动过程中松开 KEY2 后自动回到移动模式。
+- 旋转速度 / 缩放灵敏度由 `main.c` 中的 `ROTATE_DEG_PER_PX`（默认 0.3°/像素）、`ZOOM_PER_PX`（默认 0.004）、`ROTATE_3D_DEG_PER_PX`（默认 0.5°/像素）和 `VIEW_Y_PER_PX`（默认 1.0 像素/像素）控制。
+- 两张图的变换状态各自独立保存，来回切换不会重置。
+- 拖动过程中松开 KEY2 后自动回到移动模式。
 
-> 本工程不再使用 KEY1（PA34）。KEY1 是芯片的硬件 PWRKEY，长按 10 秒仍会强制复位，这是硬件设计；KEY2（PA43）是独立的用户按键，不会触发复位。
+> KEY1（PA34）是芯片的硬件 PWRKEY：短按可以切换图片，但长按 10 秒仍会强制复位，这是硬件设计。KEY2（PA43）是独立的用户按键，不会触发复位。
 
 ## 3. 触摸读取
 
@@ -75,24 +88,35 @@ SDK 的通用 `"touch"` 设备只向上层给一个 `struct touch_message`（`x/
 
 ## 4. 图像与 GPU
 
-- 原图：`assets/doge.png`
-- 运行时图片：300×264 RGB565，位于 `src/doge_image.h`，由 `tools/gen_image.py` 生成
-- EPIC 变换参数：
+- 图片资源：
+  - doge：`assets/doge.png` → `src/doge_image.h`，300×264 RGB565，启动时从 Flash 拷贝到内部 SRAM（158,400 字节）
+  - dancer 圆环：`assets/dancer.png` → `src/dancer_carousel_image.h`，150×151 RGB565（45,300 字节），启动时也拷贝到内部 SRAM，6 张卡片共用同一份数据
+  - 旧的 `src/dancer_image.h`（300×302 RGB565）当前不再被 `main.c` 引用，保留备用
+- doge 的 2D EPIC 变换参数：
   - `angle`：0.1° 为单位
   - `scale_x/scale_y`：1024 = 1×；小于 1024 放大，大于 1024 缩小
   - `x_offset/y_offset`：图片左上角位置
   - `pivot_x/pivot_y`：图片中心，缩放/旋转绕它进行
+- dancer 六卡 3D 圆环（真正绕圆环中心旋转）：
+  - 6 次 `type = 2` 提交使用完全相同的参数：同一源图、同一 `x_offset/y_offset`、同一 `pivot_x/pivot_y`、同一 `z_offset/pivot_z/dst_z_offset`、同一共享视点、同一 `scale = EPIC_INPUT_SCALE_NONE`；只有 `angle_adv` 相差 60°
+  - 一张卡片固定在圆环前方；旋转轴放在圆环中心。`z_offset` 与 `pivot_z` 的差就是圆环半径（`CAROUSEL_ORBIT_RADIUS_Z = 160`），所以 type2 绕中心旋转时，六张卡片的**位置、朝向和透视大小全部由同一个 3D 旋转变换产生**，不再手动计算每张卡的 x/y、上下偏移或深度缩放
+  - 初始参数：`CAROUSEL_FRONT_Z = -(SCREEN_H * 5 / 4)` 是 0° 时卡片平面的 z，`CAROUSEL_PIVOT_Z = CAROUSEL_FRONT_Z - CAROUSEL_ORBIT_RADIUS_Z`；`pivot_x = SCREEN_W / 2`，`pivot_y = CAROUSEL_RING_Y = 285`
+  - 6 张卡片角度间隔 60°，基准角由左右拖动直接修改；松手后保持当前角度、不吸附
+  - 按 `cos(angle)` 从后到前排序后逐张绘制
+  - SF32LB52X 不支持 EPIC matrix 变换路径（`EPIC_ChooseLayer()` 会返回错误），本工程改用 `HAL_API_TRANSFORM` / `HAL_EPIC_Adv` 的 3D 路径；一次 `HAL_EPIC_Adv` 只处理一个前景 3D 图层，所以 6 张卡片需要 6 次提交
+  - 六张卡片使用同一个视点：`vp_x_offset = SCREEN_W / 2`，`vp_y_offset` 为共享的 `dancer_view_y`（默认 80，即视点在圆环上方；上下拖动修改，范围 0～`SCREEN_H`）
+  - 因为这是真正的 3D 圆环，卡片转到后方时会被前面的卡片遮挡、转到侧面时会侧对屏幕，这是自然现象；默认视点在圆环上方时可以看到六张卡片的正面或顶部
+  - 每张卡片的 `clip_area` 按角度做了估算（横向 110 像素半宽、`y = 100..SCREEN_H-50`）以控制 GPU 工作量；这只是渲染裁剪优化，不改变 type2 的旋转参数
+  - 每帧先用 `DRV_EPIC_DRAW_FILL` 清全屏黑底
 - GPU 使用 **render list mode**（`CONFIG_DRV_EPIC_NEW_API=y`，single core）：
-  - `drv_epic_setup_render_buffer()` 注册两个 390×56 的 RGB888 分块缓冲区；
-  - 每次刷新用 `drv_epic_alloc_render_list()` 建一帧列表，依次提交 `DRV_EPIC_DRAW_FILL`（黑底）和 `DRV_EPIC_DRAW_IMAGE`（带 `transform_cfg` 的 RGB565 图片）；
-  - `EPIC_MSG_RENDER_DRAW` 提交后，EPIC 分条渲染，`partial_done_cb` 每完成一条就调用 `lcd_flush()` 刷到屏幕，最后通过信号量等待整帧完成；
-  - LCD 分块回刷由 `src/lcd.c` 完成，需要 `CONFIG_BSP_USING_LCD_FRAMEBUFFER=y`。
-- 不再使用整屏 framebuffer；图片数据仍为 RGB565，输出分块为 RGB888。
-- 图片存放：整张 300×264 RGB565 图片（158,400 字节）在启动时从 Flash 拷贝一次到内部 SRAM（64 字节对齐），图片图层的 `data` 指向 SRAM 缓冲；`CONFIG_ROTATE_BUF_IN_SRAM` 保持关闭，因为源图已在 SRAM 中，不需要条带旋转缓冲。
-  - 之前试过把图片放 PSRAM：直接旋转明显变卡；PSRAM + 32KB 旋转缓冲接近 SRAM 版，但每帧多一次 CPU 拷贝。当前按需求改回整图常驻 SRAM。
-  - 当前静态 RAM：`390,156 / 523,264` 字节；
-  - 运行堆：`free` 显示 `total 133016, used 11480`。
-- 刷新最小间隔 20 ms
+  - **doge**：仍用分条路径。每次 `EPIC_MSG_RENDER_DRAW` 提交后 EPIC 按 390×56 的 RGB888 条带渲染，`partial_done_cb` 每完成一条就调用 `lcd_flush()` 刷屏，最后通过信号量等待整帧完成
+  - **dancer 六卡**：使用 `EPIC_MSG_RENDER_TO_BUF` 一次性把整个 render list 渲染到 PSRAM 中的整屏缓冲 `carousel_fb`（390×450 RGB888，526,500 字节，放在 L2 non-retention 段），完成后 `SCB_InvalidateDCache()`，再整帧 `lcd_flush()`，等待 LCD 完成
+  - 这样六卡的 3D 提交只有一次整帧 GPU 任务；LCD 回刷只有一次整帧 DMA，避免每张卡片/每条带反复切换
+  - LCD 回刷由 `src/lcd.c` 完成，需要 `CONFIG_BSP_USING_LCD_FRAMEBUFFER=y`
+- 图片源数据都在内部 SRAM；`carousel_fb` 是唯一的整屏 GPU 目标缓冲，位于 PSRAM。`CONFIG_ROTATE_BUF_IN_SRAM` 保持关闭。
+  - 当前静态 RAM：`435,476 / 523,264` 字节（含 doge 与 dancer 圆环源图）
+  - 运行堆：约 87.7 KB 可用
+- 渲染节流：`RENDER_MIN_INTERVAL_MS = 20`，从**帧开始**计时（不是帧结束）。如果从帧结束计时，会在每帧渲染时间之外再等 20 ms，六卡模式会被明显拖慢。
 - 串口每秒打印一行性能统计：
 
   ```
@@ -118,13 +142,19 @@ scons --board=sf32lb52-lchspi-ulp_hcpu -j8
 build_sf32lb52-lchspi-ulp_hcpu\uart_download.bat
 ```
 
+也可以直接指定 COM 口烧录三个分区（需要先关闭占用串口的工具）：
+
+```powershell
+sftool -p COM4 -c SF32LB52 -m nor write_flash "bootloader\bootloader.bin@0x12010000" "main.bin@0x12020000" "ftab\ftab.bin@0x12000000"
+```
+
 板级默认配置已经打开：
 
 ```
 CONFIG_DRV_EPIC_NEW_API=y          # render list mode
-CONFIG_BSP_USING_LCD_FRAMEBUFFER=y # lcd.c 分块回刷
+CONFIG_BSP_USING_LCD_FRAMEBUFFER=y # lcd.c 分条/整帧回刷
 CONFIG_USING_CPU_USAGE_PROFILER=y  # cpu_get_usage() 的 CPU 统计
-# CONFIG_ROTATE_BUF_IN_SRAM is not set  # 整图已常驻 SRAM，不需要条带旋转缓冲
+# CONFIG_ROTATE_BUF_IN_SRAM is not set  # 源图已在 SRAM，不需要条带旋转缓冲
 CONFIG_BSP_USING_LCD=y
 CONFIG_LCD_USING_TFT_CO5300=y
 CONFIG_BSP_USING_TOUCHD=y          # 会自动 select TSC_USING_FT6146
@@ -138,18 +168,25 @@ CONFIG_BSP_USING_KEY2=y
 
 | 文件 | 说明 |
 | --- | --- |
-| `src/main.c` | render list 构建/提交、EPIC 图层变换、单指拖动、按键处理（保留双指分支） |
-| `src/lcd.c` | LCD 分块回刷（`open_lcd` / `lcd_flush` / `wait_lcd_flush_done`） |
+| `src/main.c` | render list 构建/提交、doge 2D 变换、dancer 六卡 3D 圆环 adv 旋转、KEY1 切图、KEY2 交互（保留双指分支） |
+| `src/lcd.c` | LCD 分条/整帧回刷（`open_lcd` / `lcd_flush` / `wait_lcd_flush_done`） |
 | `src/ft6146_mt.c/.h` | FT6146 INT 门控读取、上拉配置（最多两点，按 ID 跟踪） |
-| `src/doge_image.h` | 300×264 RGB565 图片数据 |
-| `assets/doge.png` | 原始图片 |
-| `tools/gen_image.py` | PNG → RGB565 C 数组 |
+| `src/doge_image.h` | 300×264 RGB565 的 doge 图片数据 |
+| `src/dancer_carousel_image.h` | 150×151 RGB565 的 dancer 圆环图片数据，6 张卡片共用 |
+| `src/dancer_image.h` | 旧的 300×302 RGB565 dancer 图片数据，当前未使用，保留备用 |
+| `assets/doge.png` | doge 原始图片 |
+| `assets/dancer.png` | dancer 原始图片 |
+| `tools/gen_image.py` | PNG → RGB565 C 数组（`--prefix` / `--symbol` 指定宏前缀和数组名） |
 | `project/` | SCons 工程配置 |
 
 重新生成图片数据：
 
 ```powershell
 python tools/gen_image.py assets/doge.png src/doge_image.h --width 300 --height 264
+# 当前 dancer 圆环使用的 150×151 小图
+python tools/gen_image.py assets/dancer.png src/dancer_carousel_image.h --width 150 --height 151 --prefix DANCER_CAROUSEL_IMAGE --symbol dancer_carousel_rgb565
+# 旧的 300×302 大图（备用）
+python tools/gen_image.py assets/dancer.png src/dancer_image.h --width 300 --height 302 --prefix DANCER_IMAGE --symbol dancer_rgb565
 ```
 
 ## 7. 如果以后要真正的双指连续手势

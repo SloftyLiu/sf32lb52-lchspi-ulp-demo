@@ -15,6 +15,7 @@
 #include "mem_section.h"
 #include "ft6146_mt.h"
 #include "doge_image.h"
+#include "dancer_carousel_image.h"
 #include "cpu_usage_profiler.h"
 
 #define SCREEN_W                LCD_HOR_RES_MAX
@@ -30,6 +31,23 @@
 #define PI_F                    3.14159265358979323846f
 #define ROTATE_DEG_PER_PX       0.3f
 #define ZOOM_PER_PX             0.004f
+#define ROTATE_3D_DEG_PER_PX    0.5f
+#define VIEW_Y_PER_PX           1.0f
+#define CAROUSEL_COUNT          6
+#define CAROUSEL_ANGLE_STEP     60.0f
+#define CAROUSEL_IMAGE_W        DANCER_CAROUSEL_IMAGE_WIDTH
+#define CAROUSEL_IMAGE_H        DANCER_CAROUSEL_IMAGE_HEIGHT
+#define CAROUSEL_SRC_BYTES      (CAROUSEL_IMAGE_W * CAROUSEL_IMAGE_H * 2)
+/* One card is fixed at the front of the ring. Six draws use the same type-2
+   parameters and differ only in angle; the z difference is the orbit radius. */
+#define CAROUSEL_RING_Y         285.0f
+#define CAROUSEL_ORBIT_RADIUS_Z 160.0f
+#define CAROUSEL_FRONT_Z        (-(SCREEN_H * 5 / 4))
+#define CAROUSEL_PIVOT_Z        (CAROUSEL_FRONT_Z - CAROUSEL_ORBIT_RADIUS_Z)
+/* Per-card clip estimate for performance (does not change the transform). */
+#define CAROUSEL_CLIP_HALF_W    110.0f
+#define CAROUSEL_CLIP_Y0        100
+#define CAROUSEL_CLIP_Y1        (SCREEN_H - 50)
 #define PERF_PRINT_PERIOD_MS    1000
 
 /*
@@ -49,6 +67,19 @@ ALIGN(64) static uint8_t render_buffer[RENDER_BUF_BYTES * 2];
    flash/PSRAM causes random external-memory reads, which is much slower. */
 #define IMAGE_BYTES             (IMAGE_W * IMAGE_H * 2)
 ALIGN(64) static uint8_t doge_sram[IMAGE_BYTES];
+/* The six small cards all read the same image; keep it in fast SRAM. */
+ALIGN(64) static uint8_t carousel_sram[CAROUSEL_SRC_BYTES];
+
+/*
+ * The 6-card carousel is rendered to a full-screen buffer in one render-list
+ * pass (EPIC_MSG_RENDER_TO_BUF). This is much faster than putting six 3D
+ * images in a strip-rendered list, because each image is transformed once
+ * per frame instead of once per 56-line LCD strip.
+ */
+#define CAROUSEL_FB_BYTES       (SCREEN_W * SCREEN_H * 3)
+L2_NON_RET_BSS_SECT_BEGIN(carousel_fb_sect)
+L2_NON_RET_BSS_SECT(carousel_fb_sect, ALIGN(64) static uint8_t carousel_fb[CAROUSEL_FB_BYTES]);
+L2_NON_RET_BSS_SECT_END
 
 extern rt_device_t open_lcd(uint8_t *pixel_align, uint16_t framebuffer_color_format);
 extern void lcd_flush(rt_device_t dev, const EPIC_LayerConfigTypeDef *dst, uint32_t last);
@@ -77,7 +108,27 @@ static float rendered_center_x;
 static float rendered_center_y;
 static float rendered_zoom;
 static float rendered_angle;
+static float rendered_dancer_angle;
+static float rendered_dancer_view_y;
 static rt_tick_t last_render_ms;
+
+/* 0 = doge (2D transform), 1 = 6-card dancer carousel (3D). */
+static int image_mode = 0;
+static float dancer_angle = 0.0f;     /* carousel base rotation */
+static float dancer_view_y = 80.0f; /* shared 3D viewpoint above the ring */
+
+static float normalize_angle_deg(float a)
+{
+    while (a > 180.0f)
+    {
+        a -= 360.0f;
+    }
+    while (a <= -180.0f)
+    {
+        a += 360.0f;
+    }
+    return a;
+}
 
 static void partial_done_cb(drv_epic_render_list_t rl, EPIC_LayerConfigTypeDef *p_dst,
                             void *usr_data, uint32_t last)
@@ -90,6 +141,16 @@ static void partial_done_cb(drv_epic_render_list_t rl, EPIC_LayerConfigTypeDef *
     }
 }
 
+static void render_buf_done_cb(drv_epic_render_list_t rl, EPIC_LayerConfigTypeDef *p_dst,
+                               void *usr_data, uint32_t last)
+{
+    (void)rl;
+    (void)p_dst;
+    (void)usr_data;
+    (void)last;
+    rt_sem_release(&render_done_sema);
+}
+
 static void render_image(void)
 {
     drv_epic_render_buf render_buf;
@@ -100,11 +161,13 @@ static void render_image(void)
     EPIC_MsgTypeDef msg;
     uint32_t scale = (uint32_t)lroundf((float)EPIC_INPUT_SCALE_NONE / img_zoom);
     rt_err_t err;
+    int use_fb = (image_mode == 1);
 
     /* Virtual full-screen output descriptor: render_list_mode picks the real
-       tile buffers that were registered with drv_epic_setup_render_buffer(). */
+       tile buffers that were registered with drv_epic_setup_render_buffer().
+       The carousel bypasses the tiles and renders into a real full frame. */
     render_buf.cf = EPIC_COLOR_RGB888;
-    render_buf.data = (uint8_t *)0xCCCCCCCC;
+    render_buf.data = use_fb ? (uint8_t *)carousel_fb : (uint8_t *)0xCCCCCCCC;
     render_buf.area = screen_area;
 
     rl = drv_epic_alloc_render_list(&render_buf, &ow_area);
@@ -123,51 +186,176 @@ static void render_image(void)
     o->desc.fill.opa = 255;
     drv_epic_commit_op(o);
 
-    /* 2) Draw the RGB565 picture on top, transformed by EPIC. */
-    o = drv_epic_alloc_op(&render_buf);
-    RT_ASSERT(o != NULL);
-    o->op = DRV_EPIC_DRAW_IMAGE;
-    o->clip_area = screen_area;
-    HAL_EPIC_LayerConfigInit(&o->mask);
-    o->desc.blend.use_dest_as_bg = EPIC_BLEND_MODE_NORMAL;
+    /* 2) Draw the picture(s) on top. */
+    if (image_mode == 0)
+    {
+        o = drv_epic_alloc_op(&render_buf);
+        RT_ASSERT(o != NULL);
+        o->op = DRV_EPIC_DRAW_IMAGE;
+        o->clip_area = screen_area;
+        HAL_EPIC_LayerConfigInit(&o->mask);
+        o->desc.blend.use_dest_as_bg = EPIC_BLEND_MODE_NORMAL;
 
-    img = &o->desc.blend.layer;
-    HAL_EPIC_LayerConfigInit(img);
-    img->data = (uint8_t *)doge_sram;
-    img->color_mode = EPIC_COLOR_RGB565;
-    img->width = IMAGE_W;
-    img->height = IMAGE_H;
-    img->total_width = IMAGE_W;
-    img->x_offset = (int16_t)lroundf(img_center_x - IMAGE_W / 2.0f);
-    img->y_offset = (int16_t)lroundf(img_center_y - IMAGE_H / 2.0f);
-    img->color_en = false;
-    img->alpha = 255;
-    img->ax_mode = ALPHA_BLEND_RGBCOLOR;
+        img = &o->desc.blend.layer;
+        HAL_EPIC_LayerConfigInit(img);
+        img->data = (uint8_t *)doge_sram;
+        img->color_mode = EPIC_COLOR_RGB565;
+        img->width = IMAGE_W;
+        img->height = IMAGE_H;
+        img->total_width = IMAGE_W;
+        img->x_offset = (int16_t)lroundf(img_center_x - IMAGE_W / 2.0f);
+        img->y_offset = (int16_t)lroundf(img_center_y - IMAGE_H / 2.0f);
+        img->color_en = false;
+        img->alpha = 255;
+        img->ax_mode = ALPHA_BLEND_RGBCOLOR;
 
-    /* EPIC angle unit is 0.1 degree. scale < 1024 enlarges, > 1024 shrinks. */
-    img->transform_cfg.angle = (int16_t)lroundf(img_angle * 10.0f);
-    img->transform_cfg.pivot_x = IMAGE_W / 2;
-    img->transform_cfg.pivot_y = IMAGE_H / 2;
-    img->transform_cfg.scale_x = scale;
-    img->transform_cfg.scale_y = scale;
-    img->transform_cfg.h_mirror = 0;
-    img->transform_cfg.v_mirror = 0;
-    drv_epic_commit_op(o);
+        /* EPIC angle unit is 0.1 degree. scale < 1024 enlarges, > 1024 shrinks. */
+        img->transform_cfg.angle = (int16_t)lroundf(img_angle * 10.0f);
+        img->transform_cfg.pivot_x = IMAGE_W / 2;
+        img->transform_cfg.pivot_y = IMAGE_H / 2;
+        img->transform_cfg.scale_x = scale;
+        img->transform_cfg.scale_y = scale;
+        img->transform_cfg.h_mirror = 0;
+        img->transform_cfg.v_mirror = 0;
+        drv_epic_commit_op(o);
+    }
+    else
+    {
+        float angles[CAROUSEL_COUNT];
+        int order[CAROUSEL_COUNT];
+        int i;
+        int j;
+        int16_t x_offset = (int16_t)lroundf(SCREEN_W / 2.0f - CAROUSEL_IMAGE_W / 2.0f);
+        int16_t y_offset = (int16_t)lroundf(CAROUSEL_RING_Y - CAROUSEL_IMAGE_H / 2.0f);
 
-    /* 3) Submit the list; EPIC renders tiles and calls partial_done_cb()
-       for every finished strip, which flushes that strip to the LCD. */
+        for (i = 0; i < CAROUSEL_COUNT; i++)
+        {
+            angles[i] = normalize_angle_deg(dancer_angle + i * CAROUSEL_ANGLE_STEP);
+            order[i] = i;
+        }
+
+        /* Draw back cards first so the front card covers them. */
+        for (i = 0; i < CAROUSEL_COUNT; i++)
+        {
+            for (j = i + 1; j < CAROUSEL_COUNT; j++)
+            {
+                if (cosf(angles[order[j]] * (PI_F / 180.0f))
+                        < cosf(angles[order[i]] * (PI_F / 180.0f)))
+                {
+                    int tmp = order[i];
+                    order[i] = order[j];
+                    order[j] = tmp;
+                }
+            }
+        }
+
+        for (i = 0; i < CAROUSEL_COUNT; i++)
+        {
+            int idx = order[i];
+
+            o = drv_epic_alloc_op(&render_buf);
+            RT_ASSERT(o != NULL);
+            o->op = DRV_EPIC_DRAW_IMAGE;
+            {
+                float rad = angles[idx] * (PI_F / 180.0f);
+                float card_x = SCREEN_W / 2.0f
+                               - CAROUSEL_ORBIT_RADIUS_Z * 0.86f * sinf(rad);
+                int16_t clip_x0 = (int16_t)lroundf(card_x - CAROUSEL_CLIP_HALF_W);
+                int16_t clip_x1 = (int16_t)lroundf(card_x + CAROUSEL_CLIP_HALF_W);
+                int16_t clip_y0 = CAROUSEL_CLIP_Y0;
+                int16_t clip_y1 = CAROUSEL_CLIP_Y1;
+
+                if (clip_x0 < 0) clip_x0 = 0;
+                if (clip_x1 > SCREEN_W - 1) clip_x1 = SCREEN_W - 1;
+                o->clip_area.x0 = clip_x0;
+                o->clip_area.y0 = clip_y0;
+                o->clip_area.x1 = clip_x1;
+                o->clip_area.y1 = clip_y1;
+            }
+            HAL_EPIC_LayerConfigInit(&o->mask);
+            o->desc.blend.use_dest_as_bg = EPIC_BLEND_MODE_NORMAL;
+
+            img = &o->desc.blend.layer;
+            HAL_EPIC_LayerConfigInit(img);
+            img->data = (uint8_t *)carousel_sram;
+            img->color_mode = EPIC_COLOR_RGB565;
+            img->width = CAROUSEL_IMAGE_W;
+            img->height = CAROUSEL_IMAGE_H;
+            img->total_width = CAROUSEL_IMAGE_W;
+            img->x_offset = x_offset;
+            img->y_offset = y_offset;
+            img->color_en = false;
+            img->alpha = 255;
+            img->ax_mode = ALPHA_BLEND_RGBCOLOR;
+
+            /*
+             * SF32LB52X does not support the EPIC matrix transform path.
+             * One card is fixed at the ring radius; the six draws use the
+             * same parameters and differ only in the type-2 yaw angle.
+             */
+            img->transform_cfg.type = 2;
+            img->transform_cfg.scale_x = EPIC_INPUT_SCALE_NONE;
+            img->transform_cfg.scale_y = EPIC_INPUT_SCALE_NONE;
+            img->transform_cfg.pivot_x = (int16_t)lroundf(SCREEN_W / 2.0f);
+            img->transform_cfg.pivot_y = (int16_t)lroundf(CAROUSEL_RING_Y);
+            img->transform_cfg.z_offset = CAROUSEL_FRONT_Z;
+            img->transform_cfg.pivot_z = CAROUSEL_PIVOT_Z;
+            img->transform_cfg.angle_adv = (int16_t)lroundf(angles[idx] * 10.0f);
+            img->transform_cfg.vp_x_offset = (int16_t)lroundf(SCREEN_W / 2.0f);
+            img->transform_cfg.vp_y_offset = (int16_t)lroundf(dancer_view_y);
+            img->transform_cfg.dst_z_offset = CAROUSEL_FRONT_Z;
+            drv_epic_commit_op(o);
+        }
+    }
+
+    /* 3) Submit the list. */
     rt_memset(&msg, 0, sizeof(msg));
-    msg.id = EPIC_MSG_RENDER_DRAW;
-    msg.render_list = rl;
-    msg.content.rd.area = screen_area;
-    msg.content.rd.usr_data = lcd_dev;
-    msg.content.rd.pixel_align = lcd_pixel_align;
-    msg.content.rd.partial_done_cb = partial_done_cb;
-    drv_epic_render_msg_commit(&msg);
+    if (use_fb)
+    {
+        /* Render all six 3D cards into the full frame once, then flush it. */
+        msg.id = EPIC_MSG_RENDER_TO_BUF;
+        msg.render_list = rl;
+        msg.content.r2b.dst_area = screen_area;
+        msg.content.r2b.done_cb = render_buf_done_cb;
+        msg.content.r2b.usr_data = RT_NULL;
+        drv_epic_render_msg_commit(&msg);
 
-    err = rt_sem_take(&render_done_sema, rt_tick_from_millisecond(10000));
-    RT_ASSERT(RT_EOK == err);
-    wait_lcd_flush_done();
+        err = rt_sem_take(&render_done_sema, rt_tick_from_millisecond(10000));
+        RT_ASSERT(RT_EOK == err);
+
+        /* The GPU wrote through the data cache; invalidate before the CPU/DMA
+           reads the full frame back. */
+        SCB_InvalidateDCache();
+        {
+            EPIC_LayerConfigTypeDef fb_layer;
+            HAL_EPIC_LayerConfigInit(&fb_layer);
+            fb_layer.data = (uint8_t *)carousel_fb;
+            fb_layer.color_mode = EPIC_COLOR_RGB888;
+            fb_layer.width = SCREEN_W;
+            fb_layer.height = SCREEN_H;
+            fb_layer.total_width = SCREEN_W;
+            fb_layer.x_offset = 0;
+            fb_layer.y_offset = 0;
+            fb_layer.data_size = CAROUSEL_FB_BYTES;
+            lcd_flush(lcd_dev, &fb_layer, 1);
+            wait_lcd_flush_done();
+        }
+    }
+    else
+    {
+        /* Doge: render tiles and flush each strip in partial_done_cb(). */
+        msg.id = EPIC_MSG_RENDER_DRAW;
+        msg.render_list = rl;
+        msg.content.rd.area = screen_area;
+        msg.content.rd.usr_data = lcd_dev;
+        msg.content.rd.pixel_align = lcd_pixel_align;
+        msg.content.rd.partial_done_cb = partial_done_cb;
+        drv_epic_render_msg_commit(&msg);
+
+        err = rt_sem_take(&render_done_sema, rt_tick_from_millisecond(10000));
+        RT_ASSERT(RT_EOK == err);
+        wait_lcd_flush_done();
+    }
 }
 
 static float angle_delta_deg(float a, float b)
@@ -224,6 +412,12 @@ static void apply_rotate_delta(float delta_deg)
     }
 }
 
+#ifndef BSP_KEY1_PIN
+#define BSP_KEY1_PIN            34
+#endif
+#ifndef BSP_KEY1_ACTIVE_HIGH
+#define BSP_KEY1_ACTIVE_HIGH    1
+#endif
 #ifndef BSP_KEY2_PIN
 #define BSP_KEY2_PIN            43
 #endif
@@ -298,9 +492,13 @@ static void gesture_loop(void)
     float mod_acc_y = 0.0f;
     uint32_t perf_frames = 0;
     rt_tick_t perf_last_ms;
+    struct key_state key1;
     struct key_state key2;
+    int key1_last;
 
+    key_init(&key1, BSP_KEY1_PIN, BSP_KEY1_ACTIVE_HIGH);
     key_init(&key2, BSP_KEY2_PIN, BSP_KEY2_ACTIVE_HIGH);
+    key1_last = key1.stable;
     last_render_ms = rt_tick_get_millisecond();
     perf_last_ms = last_render_ms;
 
@@ -331,7 +529,20 @@ static void gesture_loop(void)
             }
         }
 
+        key_update(&key1);
         key_update(&key2);
+
+        if (key1.stable && !key1_last)
+        {
+            image_mode = !image_mode;
+            single_down = RT_FALSE;
+            drag_mode = 0;
+            mod_acc_x = 0.0f;
+            mod_acc_y = 0.0f;
+            dirty = RT_TRUE;
+            rt_kprintf("image: %s\n", image_mode ? "dancer (3D)" : "doge (2D)");
+        }
+        key1_last = key1.stable;
 
         if (count == 2)
         {
@@ -435,8 +646,36 @@ static void gesture_loop(void)
             rt_uint16_t x = cur[slot].x;
             rt_uint16_t y = cur[slot].y;
 
-            if (!single_down)
+            if (image_mode == 1)
             {
+                /* Horizontal drag: horizontal 3D rotation.
+                   Vertical drag: move the 3D viewpoint up/down. */
+                if (single_down)
+                {
+                    float dx = (float)x - (float)single_x;
+                    float dy = (float)y - (float)single_y;
+
+                    dancer_angle -= dx * ROTATE_3D_DEG_PER_PX;
+                    while (dancer_angle > 180.0f)
+                    {
+                        dancer_angle -= 360.0f;
+                    }
+                    while (dancer_angle <= -180.0f)
+                    {
+                        dancer_angle += 360.0f;
+                    }
+
+                    dancer_view_y += dy * VIEW_Y_PER_PX;
+                    if (dancer_view_y < 0.0f)
+                    {
+                        dancer_view_y = 0.0f;
+                    }
+                    else if (dancer_view_y > (float)SCREEN_H)
+                    {
+                        dancer_view_y = (float)SCREEN_H;
+                    }
+                }
+
                 single_x = x;
                 single_y = y;
                 single_down = RT_TRUE;
@@ -446,76 +685,88 @@ static void gesture_loop(void)
             }
             else
             {
-                float dx = (float)x - (float)single_x;
-                float dy = (float)y - (float)single_y;
-
-                if (key2.stable)
+                if (!single_down)
                 {
-                    if (drag_mode == 0)
-                    {
-                        /* Wait until the drag direction is clear, then lock
-                           the whole touch drag to that axis. */
-                        mod_acc_x += dx;
-                        mod_acc_y += dy;
-                        if (fabsf(mod_acc_x) + fabsf(mod_acc_y) >= MOD_AXIS_LOCK_PX)
-                        {
-                            drag_mode = (fabsf(mod_acc_x) >= fabsf(mod_acc_y)) ? 1 : 2;
-                            dx = mod_acc_x;
-                            dy = mod_acc_y;
-                            mod_acc_x = 0.0f;
-                            mod_acc_y = 0.0f;
-                        }
-                    }
-
-                    if (drag_mode == 1)
-                    {
-                        /* KEY2 + left/right drag: right -> CW, left -> CCW. */
-                        apply_rotate_delta(dx * ROTATE_DEG_PER_PX);
-                    }
-                    else if (drag_mode == 2)
-                    {
-                        /* KEY2 + up/down drag: up -> zoom in, down -> zoom out. */
-                        apply_zoom_factor(expf(-dy * ZOOM_PER_PX));
-                    }
+                    single_x = x;
+                    single_y = y;
+                    single_down = RT_TRUE;
+                    drag_mode = 0;
+                    mod_acc_x = 0.0f;
+                    mod_acc_y = 0.0f;
                 }
                 else
                 {
-                    if (drag_mode != 0)
+                    float dx = (float)x - (float)single_x;
+                    float dy = (float)y - (float)single_y;
+
+                    if (key2.stable)
                     {
-                        /* KEY2 was released while dragging: skip this frame
-                           and go back to move mode. */
-                        drag_mode = 0;
-                        mod_acc_x = 0.0f;
-                        mod_acc_y = 0.0f;
+                        if (drag_mode == 0)
+                        {
+                            /* Wait until the drag direction is clear, then lock
+                               the whole touch drag to that axis. */
+                            mod_acc_x += dx;
+                            mod_acc_y += dy;
+                            if (fabsf(mod_acc_x) + fabsf(mod_acc_y) >= MOD_AXIS_LOCK_PX)
+                            {
+                                drag_mode = (fabsf(mod_acc_x) >= fabsf(mod_acc_y)) ? 1 : 2;
+                                dx = mod_acc_x;
+                                dy = mod_acc_y;
+                                mod_acc_x = 0.0f;
+                                mod_acc_y = 0.0f;
+                            }
+                        }
+
+                        if (drag_mode == 1)
+                        {
+                            /* KEY2 + left/right drag: right -> CW, left -> CCW. */
+                            apply_rotate_delta(dx * ROTATE_DEG_PER_PX);
+                        }
+                        else if (drag_mode == 2)
+                        {
+                            /* KEY2 + up/down drag: up -> zoom in, down -> zoom out. */
+                            apply_zoom_factor(expf(-dy * ZOOM_PER_PX));
+                        }
                     }
                     else
                     {
-                        float nx = img_center_x + dx;
-                        float ny = img_center_y + dy;
+                        if (drag_mode != 0)
+                        {
+                            /* KEY2 was released while dragging: skip this frame
+                               and go back to move mode. */
+                            drag_mode = 0;
+                            mod_acc_x = 0.0f;
+                            mod_acc_y = 0.0f;
+                        }
+                        else
+                        {
+                            float nx = img_center_x + dx;
+                            float ny = img_center_y + dy;
 
-                        if (nx < 0.0f)
-                        {
-                            nx = 0.0f;
+                            if (nx < 0.0f)
+                            {
+                                nx = 0.0f;
+                            }
+                            else if (nx > (float)SCREEN_W)
+                            {
+                                nx = (float)SCREEN_W;
+                            }
+                            if (ny < 0.0f)
+                            {
+                                ny = 0.0f;
+                            }
+                            else if (ny > (float)SCREEN_H)
+                            {
+                                ny = (float)SCREEN_H;
+                            }
+                            img_center_x = nx;
+                            img_center_y = ny;
                         }
-                        else if (nx > (float)SCREEN_W)
-                        {
-                            nx = (float)SCREEN_W;
-                        }
-                        if (ny < 0.0f)
-                        {
-                            ny = 0.0f;
-                        }
-                        else if (ny > (float)SCREEN_H)
-                        {
-                            ny = (float)SCREEN_H;
-                        }
-                        img_center_x = nx;
-                        img_center_y = ny;
                     }
-                }
 
-                single_x = x;
-                single_y = y;
+                    single_x = x;
+                    single_y = y;
+                }
             }
 
             if (gesture_started)
@@ -543,7 +794,9 @@ static void gesture_loop(void)
         if (fabsf(img_center_x - rendered_center_x) > 0.05f
                 || fabsf(img_center_y - rendered_center_y) > 0.05f
                 || fabsf(img_zoom - rendered_zoom) > 0.002f
-                || angle_delta_deg(img_angle, rendered_angle) > 0.1f)
+                || angle_delta_deg(img_angle, rendered_angle) > 0.1f
+                || angle_delta_deg(dancer_angle, rendered_dancer_angle) > 0.1f
+                || fabsf(dancer_view_y - rendered_dancer_view_y) > 0.05f)
         {
             dirty = RT_TRUE;
         }
@@ -554,12 +807,16 @@ static void gesture_loop(void)
 
             if ((now - last_render_ms) >= RENDER_MIN_INTERVAL_MS)
             {
+                /* Throttle from frame start, not frame end; otherwise the
+                   render time is added to the 20 ms interval. */
+                last_render_ms = now;
                 render_image();
                 rendered_center_x = img_center_x;
                 rendered_center_y = img_center_y;
                 rendered_zoom = img_zoom;
                 rendered_angle = img_angle;
-                last_render_ms = rt_tick_get_millisecond();
+                rendered_dancer_angle = dancer_angle;
+                rendered_dancer_view_y = dancer_view_y;
                 perf_frames++;
                 dirty = RT_FALSE;
             }
@@ -603,7 +860,8 @@ int main(int argc, char *argv[])
     uint8_t pixel_align = 1;
 
     rt_kprintf("EPIC picture transform demo (render list mode, single-touch panel)\n");
-    rt_kprintf("No key + drag: move | KEY2 + left/right: rotate (right=CW, left=CCW) | KEY2 + up/down: zoom (up=in, down=out)\n");
+    rt_kprintf("KEY1: switch image | doge: drag=move, KEY2 left/right=rotate, KEY2 up/down=zoom\n");
+    rt_kprintf("dancer: 6-card ring, left/right = rotate, up/down = viewpoint\n");
 
     lcd_dev = open_lcd(&pixel_align, RENDER_BUF_CF);
     if (lcd_dev == RT_NULL)
@@ -618,10 +876,12 @@ int main(int argc, char *argv[])
                                  RENDER_BUF_BYTES);
     rt_sem_init(&render_done_sema, "rl_done", 0, RT_IPC_FLAG_FIFO);
 
-    /* Copy the picture from flash to SRAM once, then never read it from
+    /* Copy the pictures from flash to SRAM once, then never read them from
        flash again while rotating/zooming. */
     rt_memcpy(doge_sram, doge_rgb565, IMAGE_BYTES);
-    rt_kprintf("image copied to SRAM, %d bytes\n", IMAGE_BYTES);
+    rt_memcpy(carousel_sram, dancer_carousel_rgb565, CAROUSEL_SRC_BYTES);
+    rt_kprintf("images copied to SRAM, %d + %d bytes\n",
+               IMAGE_BYTES, CAROUSEL_SRC_BYTES);
 
     /* Show the picture once before touch is enabled. */
     render_image();
@@ -629,6 +889,8 @@ int main(int argc, char *argv[])
     rendered_center_y = img_center_y;
     rendered_zoom = img_zoom;
     rendered_angle = img_angle;
+    rendered_dancer_angle = dancer_angle;
+    rendered_dancer_view_y = dancer_view_y;
 
     if (ft6146_mt_init() == RT_EOK)
     {
