@@ -109,18 +109,18 @@ SDK 的通用 `"touch"` 设备只向上层给一个 `struct touch_message`（`x/
   - 每张卡片的 `clip_area` 按角度做了估算（横向 110 像素半宽、`y = 100..SCREEN_H-50`）以控制 GPU 工作量；这只是渲染裁剪优化，不改变 type2 的旋转参数
   - 每帧先用 `DRV_EPIC_DRAW_FILL` 清全屏黑底
 - GPU 使用 **render list mode**（`CONFIG_DRV_EPIC_NEW_API=y`，single core）：
-  - **doge**：仍用分条路径。每次 `EPIC_MSG_RENDER_DRAW` 提交后 EPIC 按 390×56 的 RGB888 条带渲染，`partial_done_cb` 每完成一条就调用 `lcd_flush()` 刷屏，最后通过信号量等待整帧完成
-  - **dancer 六卡**：使用 `EPIC_MSG_RENDER_TO_BUF` 一次性把整个 render list 渲染到 PSRAM 中的整屏缓冲 `carousel_fb`（390×450 RGB888，526,500 字节，放在 L2 non-retention 段），完成后 `SCB_InvalidateDCache()`，再整帧 `lcd_flush()`，等待 LCD 完成
-  - 这样六卡的 3D 提交只有一次整帧 GPU 任务；LCD 回刷只有一次整帧 DMA，避免每张卡片/每条带反复切换
+  - **doge** 和 **dancer 六卡** 都使用 `EPIC_MSG_RENDER_TO_BUF` 一次性把整个 render list 渲染到 PSRAM 中的整屏缓冲 `carousel_fb`（390×450 RGB888，526,500 字节，放在 L2 non-retention 段），完成后 `SCB_InvalidateDCache()`，再整帧 `lcd_flush()`，等待 LCD 完成
+  - 两种模式每帧只有一次整帧 GPU 任务和一次整帧 LCD 回刷；不再使用内部 SRAM 的 56 行分条双缓冲，也删除了 `partial_done_cb` 分条刷屏路径
+  - doge 的 2D 图像和 dancer 的六张 3D 卡片共用同一个 `carousel_fb`；doge 源图仍在内部 SRAM，GPU 从 SRAM 读取源图
   - LCD 回刷由 `src/lcd.c` 完成，需要 `CONFIG_BSP_USING_LCD_FRAMEBUFFER=y`
 - 图片源数据都在内部 SRAM；`carousel_fb` 是唯一的整屏 GPU 目标缓冲，位于 PSRAM。`CONFIG_ROTATE_BUF_IN_SRAM` 保持关闭。
-  - 当前静态 RAM：`435,476 / 523,264` 字节（含 doge 与 dancer 圆环源图）
-  - 运行堆：约 87.7 KB 可用
+  - 当前静态 RAM：`304,436 / 523,264` 字节（含 doge 与 dancer 圆环源图）
+  - 运行堆：约 218.8 KB 可用
 - 渲染节流：`RENDER_MIN_INTERVAL_MS = 20`，从**帧开始**计时（不是帧结束）。如果从帧结束计时，会在每帧渲染时间之外再等 20 ms，六卡模式会被明显拖慢。
 - 串口每秒打印一行性能统计：
 
   ```
-  perf: fps=28.5 cpu=4.8%
+  perf: fps=35.5 cpu=4.8%
   ```
 
   - `fps`：最近 1 秒内实际完成的 `render_image()` 帧数；没有触摸操作时为 `0.0`；
@@ -152,7 +152,7 @@ sftool -p COM4 -c SF32LB52 -m nor write_flash "bootloader\bootloader.bin@0x12010
 
 ```
 CONFIG_DRV_EPIC_NEW_API=y          # render list mode
-CONFIG_BSP_USING_LCD_FRAMEBUFFER=y # lcd.c 分条/整帧回刷
+CONFIG_BSP_USING_LCD_FRAMEBUFFER=y # lcd.c 整帧回刷
 CONFIG_USING_CPU_USAGE_PROFILER=y  # cpu_get_usage() 的 CPU 统计
 # CONFIG_ROTATE_BUF_IN_SRAM is not set  # 源图已在 SRAM，不需要条带旋转缓冲
 CONFIG_BSP_USING_LCD=y
@@ -169,7 +169,7 @@ CONFIG_BSP_USING_KEY2=y
 | 文件 | 说明 |
 | --- | --- |
 | `src/main.c` | render list 构建/提交、doge 2D 变换、dancer 六卡 3D 圆环 adv 旋转、KEY1 切图、KEY2 交互（保留双指分支） |
-| `src/lcd.c` | LCD 分条/整帧回刷（`open_lcd` / `lcd_flush` / `wait_lcd_flush_done`） |
+| `src/lcd.c` | LCD 整帧回刷（`open_lcd` / `lcd_flush` / `wait_lcd_flush_done`） |
 | `src/ft6146_mt.c/.h` | FT6146 INT 门控读取、上拉配置（最多两点，按 ID 跟踪） |
 | `src/doge_image.h` | 300×264 RGB565 的 doge 图片数据 |
 | `src/dancer_carousel_image.h` | 150×151 RGB565 的 dancer 圆环图片数据，6 张卡片共用 |

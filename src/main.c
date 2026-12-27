@@ -50,18 +50,8 @@
 #define CAROUSEL_CLIP_Y1        (SCREEN_H - 50)
 #define PERF_PRINT_PERIOD_MS    1000
 
-/*
- * EPIC render list mode works on tiles; the driver renders one strip of the
- * screen at a time into the two ping-pong buffers below and flushes each
- * strip to the LCD from its partial-done callback.
- */
-#define RENDER_BUF_WIDTH        LCD_HOR_RES_MAX
-#define RENDER_BUF_HEIGHT       (LCD_VER_RES_MAX / 8)
+/* Both doge and the dancer carousel render into the full-frame PSRAM buffer. */
 #define RENDER_BUF_CF           RTGRAPHIC_PIXEL_FORMAT_RGB888
-#define RENDER_BUF_PIXEL_BYTES  3
-#define RENDER_BUF_BYTES        (RENDER_BUF_WIDTH * RENDER_BUF_HEIGHT * RENDER_BUF_PIXEL_BYTES)
-
-ALIGN(64) static uint8_t render_buffer[RENDER_BUF_BYTES * 2];
 
 /* Keep the whole RGB565 source image in internal SRAM: rotating it from
    flash/PSRAM causes random external-memory reads, which is much slower. */
@@ -86,7 +76,7 @@ extern void lcd_flush(rt_device_t dev, const EPIC_LayerConfigTypeDef *dst, uint3
 extern void wait_lcd_flush_done(void);
 
 static rt_device_t lcd_dev = RT_NULL;
-static uint8_t lcd_pixel_align = 1;
+
 static struct rt_semaphore render_done_sema;
 
 static const EPIC_AreaTypeDef screen_area =
@@ -130,17 +120,6 @@ static float normalize_angle_deg(float a)
     return a;
 }
 
-static void partial_done_cb(drv_epic_render_list_t rl, EPIC_LayerConfigTypeDef *p_dst,
-                            void *usr_data, uint32_t last)
-{
-    (void)rl;
-    lcd_flush((rt_device_t)usr_data, p_dst, last);
-    if (last)
-    {
-        rt_sem_release(&render_done_sema);
-    }
-}
-
 static void render_buf_done_cb(drv_epic_render_list_t rl, EPIC_LayerConfigTypeDef *p_dst,
                                void *usr_data, uint32_t last)
 {
@@ -161,13 +140,10 @@ static void render_image(void)
     EPIC_MsgTypeDef msg;
     uint32_t scale = (uint32_t)lroundf((float)EPIC_INPUT_SCALE_NONE / img_zoom);
     rt_err_t err;
-    int use_fb = (image_mode == 1);
 
-    /* Virtual full-screen output descriptor: render_list_mode picks the real
-       tile buffers that were registered with drv_epic_setup_render_buffer().
-       The carousel bypasses the tiles and renders into a real full frame. */
+    /* Full-screen destination in PSRAM, shared by doge and the carousel. */
     render_buf.cf = EPIC_COLOR_RGB888;
-    render_buf.data = use_fb ? (uint8_t *)carousel_fb : (uint8_t *)0xCCCCCCCC;
+    render_buf.data = (uint8_t *)carousel_fb;
     render_buf.area = screen_area;
 
     rl = drv_epic_alloc_render_list(&render_buf, &ow_area);
@@ -310,50 +286,32 @@ static void render_image(void)
 
     /* 3) Submit the list. */
     rt_memset(&msg, 0, sizeof(msg));
-    if (use_fb)
+    /* Render the full frame once, then flush it to the LCD. */
+    msg.id = EPIC_MSG_RENDER_TO_BUF;
+    msg.render_list = rl;
+    msg.content.r2b.dst_area = screen_area;
+    msg.content.r2b.done_cb = render_buf_done_cb;
+    msg.content.r2b.usr_data = RT_NULL;
+    drv_epic_render_msg_commit(&msg);
+
+    err = rt_sem_take(&render_done_sema, rt_tick_from_millisecond(10000));
+    RT_ASSERT(RT_EOK == err);
+
+    /* The GPU wrote through the data cache; invalidate before the CPU/DMA
+       reads the full frame back. */
+    SCB_InvalidateDCache();
     {
-        /* Render all six 3D cards into the full frame once, then flush it. */
-        msg.id = EPIC_MSG_RENDER_TO_BUF;
-        msg.render_list = rl;
-        msg.content.r2b.dst_area = screen_area;
-        msg.content.r2b.done_cb = render_buf_done_cb;
-        msg.content.r2b.usr_data = RT_NULL;
-        drv_epic_render_msg_commit(&msg);
-
-        err = rt_sem_take(&render_done_sema, rt_tick_from_millisecond(10000));
-        RT_ASSERT(RT_EOK == err);
-
-        /* The GPU wrote through the data cache; invalidate before the CPU/DMA
-           reads the full frame back. */
-        SCB_InvalidateDCache();
-        {
-            EPIC_LayerConfigTypeDef fb_layer;
-            HAL_EPIC_LayerConfigInit(&fb_layer);
-            fb_layer.data = (uint8_t *)carousel_fb;
-            fb_layer.color_mode = EPIC_COLOR_RGB888;
-            fb_layer.width = SCREEN_W;
-            fb_layer.height = SCREEN_H;
-            fb_layer.total_width = SCREEN_W;
-            fb_layer.x_offset = 0;
-            fb_layer.y_offset = 0;
-            fb_layer.data_size = CAROUSEL_FB_BYTES;
-            lcd_flush(lcd_dev, &fb_layer, 1);
-            wait_lcd_flush_done();
-        }
-    }
-    else
-    {
-        /* Doge: render tiles and flush each strip in partial_done_cb(). */
-        msg.id = EPIC_MSG_RENDER_DRAW;
-        msg.render_list = rl;
-        msg.content.rd.area = screen_area;
-        msg.content.rd.usr_data = lcd_dev;
-        msg.content.rd.pixel_align = lcd_pixel_align;
-        msg.content.rd.partial_done_cb = partial_done_cb;
-        drv_epic_render_msg_commit(&msg);
-
-        err = rt_sem_take(&render_done_sema, rt_tick_from_millisecond(10000));
-        RT_ASSERT(RT_EOK == err);
+        EPIC_LayerConfigTypeDef fb_layer;
+        HAL_EPIC_LayerConfigInit(&fb_layer);
+        fb_layer.data = (uint8_t *)carousel_fb;
+        fb_layer.color_mode = EPIC_COLOR_RGB888;
+        fb_layer.width = SCREEN_W;
+        fb_layer.height = SCREEN_H;
+        fb_layer.total_width = SCREEN_W;
+        fb_layer.x_offset = 0;
+        fb_layer.y_offset = 0;
+        fb_layer.data_size = CAROUSEL_FB_BYTES;
+        lcd_flush(lcd_dev, &fb_layer, 1);
         wait_lcd_flush_done();
     }
 }
@@ -869,11 +827,13 @@ int main(int argc, char *argv[])
         rt_kprintf("lcd open failed\n");
         return -1;
     }
-    lcd_pixel_align = pixel_align;
 
     drv_gpu_open();
-    drv_epic_setup_render_buffer(&render_buffer[0], &render_buffer[RENDER_BUF_BYTES],
-                                 RENDER_BUF_BYTES);
+    /* The render-list manager still needs init; strip buffers are no longer
+       used because both modes render to the full-frame PSRAM buffer. */
+    drv_epic_setup_render_buffer((uint8_t *)carousel_fb,
+                                 (uint8_t *)carousel_fb + CAROUSEL_FB_BYTES / 2,
+                                 CAROUSEL_FB_BYTES / 2);
     rt_sem_init(&render_done_sema, "rl_done", 0, RT_IPC_FLAG_FIFO);
 
     /* Copy the pictures from flash to SRAM once, then never read them from
