@@ -1,4 +1,4 @@
-# 四页演示：2D 变换 + 六卡 3D 圆环 + 麦克风波形/调音器 + 音高飞行游戏
+# 五页演示：2D 变换 + 六卡 3D 圆环 + 调音器 + 两个声控游戏
 
 源码路径：`gpu/touch_transform`
 
@@ -19,9 +19,9 @@
 - 实测用手指双指操作时，寄存器 `TD_STATUS` 始终是 `1`，只有一个 `id=0` 的点；
 - 官方 openvela / PebbleOS 对这块屏也标注为 one contact。
 
-所以**无法用两个坐标点做连续的双指缩放/旋转**。当前工程包含四个页面：
+所以**无法用两个坐标点做连续的双指缩放/旋转**。当前工程包含五个页面：
 
-- **KEY1 短按**：以约 300 ms 的左滑动画按 `doge → dancer → audio → game → doge` 顺序循环切页，切页后各页状态恢复默认值
+- **KEY1 短按**：以约 300 ms 的左滑动画按 `doge → dancer → audio → game → tetris → doge` 顺序循环切页，切页后各页状态恢复默认值
 - **doge 图**：
   - 不按按键，单指拖动：移动图片
   - 按住 KEY2，左右拖动：旋转图片（右拖顺时针，左拖逆时针）
@@ -43,6 +43,12 @@
   - 小鸟平滑跟随目标音高，无声或无法识别音高时受重力掉落；音量阈值随环境底噪自适应，保留 120 ms 声音保持以避免抖动；
   - 水管持续向左移动，间隙位置按系统计时与重开计数生成不同的伪随机序列；穿过水管得分，碰到水管或地面则结束；分数越高，水管速度越快、间隙逐渐缩小；
   - KEY2 重新开始，离开页面后自动关闭麦克风，再次进入时游戏状态复位。
+- **tetris 声控俄罗斯方块页**：
+  - 10×20 棋盘、七种彩色方块、下一块预览、消行计分和每 10 行升级加速；
+  - C#3（约 138.6 Hz）顺时针旋转，E3（约 164.8 Hz）左移，G#3（约 207.7 Hz）右移，B3（约 246.9 Hz）软降；
+  - 音分偏差限制在 ±45 cents，持续唱旋转/左移/右移音时每 300/260/260 ms 重复，持续唱 B3 时每 170 ms 软降；
+  - 旋转包含简单墙踢修正；KEY2 重开并生成新的随机方块序列；
+  - 棋盘使用 180×360 RGB565 PSRAM 图层，只在移动、旋转或锁定后由 CPU 重绘，再以一次 GPU 图片操作合成，避免方块冲顶时数百个矩形操作耗尽 render-list 内存。
 
 代码里仍保留“检测到 2 个触点就用双指相似变换”的分支，以后换用能同时上报两点的触摸屏时无需改渲染部分。
 
@@ -50,7 +56,7 @@
 
 | 操作 | 功能 |
 | --- | --- |
-| KEY1（PA34）短按 | 左滑循环切换 doge → dancer → audio → game → doge，切页后复位各页状态 |
+| KEY1（PA34）短按 | 左滑循环切换 doge → dancer → audio → game → tetris → doge，切页后复位各页状态 |
 | doge：不按按键，单指在屏幕上拖动 | 移动图片 |
 | doge：按住 KEY2（PA43），左右拖动 | 旋转：右拖顺时针，左拖逆时针 |
 | doge：按住 KEY2（PA43），上下拖动 | 缩放：上拖放大，下拖缩小 |
@@ -59,6 +65,10 @@
 | audio：自动采集 | 96 列实时麦克风波形、RMS 音量条和峰值标记，以及音名、频率和偏高/偏低指示；触摸不改变页面状态 |
 | game：唱出稳定音高 | 音高控制小鸟高度，无声时下落，穿过水管得分 |
 | game：KEY2（PA43）短按 | 复位小鸟、水管和分数，重新开始 |
+| tetris：C#3 | 顺时针旋转当前方块，带简单墙踢 |
+| tetris：E3 / G#3 | 左移 / 右移当前方块 |
+| tetris：B3 | 软降，持续发声时连续下落 |
+| tetris：KEY2（PA43）短按 | 清空棋盘、分数和方块序列，重新开始 |
 
 - doge 图按住 KEY2 开始拖动后，先移动约 3 个像素确定方向轴，本次拖动会锁定在该轴（左右旋转或上下缩放）；松手或松开 KEY2 后可重新选择。
 - dancer 图的左右拖动改变整个圆环的基准角度，上下拖动改共享竖直视点 `vp_y_offset`；两个方向可以同时叠加，KEY2 对 dancer 图不起作用。
@@ -126,18 +136,18 @@ SDK 的通用 `"touch"` 设备只向上层给一个 `struct touch_message`（`x/
   - 每张卡片的 `clip_area` 按角度做了估算（横向 110 像素半宽、`y = 100..SCREEN_H-50`）以控制 GPU 工作量；这只是渲染裁剪优化，不改变 type2 的旋转参数
   - 每帧先用 `DRV_EPIC_DRAW_FILL` 清全屏黑底
 - GPU 使用 **render list mode**（`CONFIG_DRV_EPIC_NEW_API=y`，single core）：
-  - **doge**、**dancer 六卡**、**audio 波形**和 **game 飞行游戏**都使用 `EPIC_MSG_RENDER_TO_BUF` 一次性把整个 render list 渲染到 PSRAM 中的整屏缓冲 `carousel_fb`（390×450 RGB888，526,500 字节，放在 L2 non-retention 段），完成后 `SCB_InvalidateDCache()`，再整帧 `lcd_flush()`，等待 LCD 完成
-  - KEY1 切页时先把当前页渲染到 `carousel_fb`，再把默认状态的目标页渲染到 `page_next_fb`，按约 300 ms 的进度逐帧由 GPU 合成到 `page_slide_fb` 并刷屏；四个页面统一向左循环切换。每个动画帧使用两次带 X 偏移和屏幕裁剪的 `DRV_EPIC_DRAW_IMAGE`，不再由 CPU 逐行复制像素；两个额外整屏缓冲共占用 1,053,000 字节 PSRAM，动画期间暂停触摸处理，结束后恢复正常交互
+  - **doge**、**dancer 六卡**、**audio 波形**、**game 飞行游戏**和 **tetris 俄罗斯方块**都使用 `EPIC_MSG_RENDER_TO_BUF` 一次性把整个 render list 渲染到 PSRAM 中的整屏缓冲 `carousel_fb`（390×450 RGB888，526,500 字节，放在 L2 non-retention 段），完成后 `SCB_InvalidateDCache()`，再整帧 `lcd_flush()`，等待 LCD 完成
+  - KEY1 切页时先把当前页渲染到 `carousel_fb`，再把默认状态的目标页渲染到 `page_next_fb`，按约 300 ms 的进度逐帧由 GPU 合成到 `page_slide_fb` 并刷屏；五个页面统一向左循环切换。每个动画帧使用两次带 X 偏移和屏幕裁剪的 `DRV_EPIC_DRAW_IMAGE`，不再由 CPU 逐行复制像素；两个额外整屏缓冲共占用 1,053,000 字节 PSRAM，动画期间暂停触摸处理，结束后恢复正常交互
   - audio 页每次读取最近 512 个 PCM 采样（32 ms），去除窗口直流分量后映射为 96 列最小/最大包络；约 33 ms 刷新一次，每帧约 100 个 `DRV_EPIC_DRAW_FILL` 操作完成波形、中心线、RMS 音量条、峰值和采集状态绘制
   - 调音器每 100 ms 取最近 1024 点 PCM，使用 512 点归一化自相关检测基频，滞后范围 16～246 点，对应约 65～1000 Hz；抛物线插值提高周期分辨率，再按十二平均律和 A4=440 Hz 换算音名及 cents。相关度或 RMS 不足时不输出新结果，短暂失败保留最近结果 300 ms
   - 调音文字和方向符号先由 CPU 光栅化到 390×95 RGB888 PSRAM 图层，三排依次居中显示音分/方向、大号音名/八度和实测频率，排间保留间距；仅分析更新时重绘并清理 DCache，随后作为一次 GPU 图片操作合成，避免为每个文字像素创建 GPU 操作；音分表仍用 GPU 矩形绘制
   - 音频采集使用 `audio_server` 的 `AUDIO_TYPE_LOCAL_RECORD`，16 kHz、单声道、PCM16；回调只写 2048 采样（4 KB）的环形缓冲，显示侧通过序号一致性检查读取快照，不在回调中刷屏或打印日志
-  - 四种页面每帧只有一次整帧 GPU 任务和一次整帧 LCD 回刷；不再使用内部 SRAM 的 56 行分条双缓冲，也删除了 `partial_done_cb` 分条刷屏路径
-  - doge、dancer、audio 和 game 共用 `carousel_fb`；切页动画额外使用 `page_next_fb` 和 `page_slide_fb`。doge 源图仍在内部 SRAM，GPU 从 SRAM 读取源图
+  - 五种页面每帧只有一次整帧 GPU 任务和一次整帧 LCD 回刷；不再使用内部 SRAM 的 56 行分条双缓冲，也删除了 `partial_done_cb` 分条刷屏路径
+  - doge、dancer、audio、game 和 tetris 共用 `carousel_fb`；切页动画额外使用 `page_next_fb` 和 `page_slide_fb`。doge 源图仍在内部 SRAM，GPU 从 SRAM 读取源图
   - LCD 回刷由 `src/lcd.c` 完成，需要 `CONFIG_BSP_USING_LCD_FRAMEBUFFER=y`
 - 图片源数据都在内部 SRAM；`carousel_fb`、`page_next_fb` 和 `page_slide_fb` 三个整屏缓冲位于 PSRAM。`CONFIG_ROTATE_BUF_IN_SRAM` 保持关闭。
-  - 当前静态 RAM：`329,152 / 523,264` 字节（含图片、音频服务、PCM 缓冲、调音器和游戏）
-  - 剩余内部 RAM：约 190 KB
+  - 当前静态 RAM：`329,924 / 523,264` 字节（含图片、音频服务、PCM 缓冲、调音器和两个游戏）
+  - 剩余内部 RAM：约 189 KB
 - 渲染节流：`RENDER_MIN_INTERVAL_MS = 20`，从**帧开始**计时（不是帧结束）。如果从帧结束计时，会在每帧渲染时间之外再等 20 ms，六卡模式会被明显拖慢。
 - 串口每秒打印一行性能统计：
 
@@ -191,8 +201,9 @@ CONFIG_BSP_USING_KEY2=y
 
 | 文件 | 说明 |
 | --- | --- |
-| `src/main.c` | 四页 render list 构建/提交、doge 2D 变换、dancer 六卡 3D 圆环、audio 波形与 RMS 绘制、KEY1 GPU 滑动切页、KEY2 交互 |
+| `src/main.c` | 五页 render list 构建/提交、doge 2D 变换、dancer 六卡 3D 圆环、audio 波形与 RMS 绘制、KEY1 GPU 滑动切页、KEY2 交互 |
 | `src/flappy_game.c/.h` | 音高飞行物理、自适应声音门限、水管/得分/碰撞状态机，以及蓝天、像素小鸟、绿色水管和文字的 GPU 绘制 |
+| `src/tetris_game.c/.h` | 四种音高命令、4×4 旋转与墙踢、消行/计分/升级、随机方块序列、PSRAM 棋盘图层和 GPU 合成 |
 | `src/audio_wave.c/.h` | `audio_server` 麦克风打开/关闭、PCM 环形缓冲和一致性快照读取 |
 | `src/audio_tuner.c/.h` | 基频自相关检测、十二平均律音名与 A4=440 Hz 音分计算 |
 | `src/tuner_gfx.c/.h` | 调音器音名、频率、音分与方向符号的小型 RGB888 文字层 |

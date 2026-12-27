@@ -21,6 +21,7 @@
 #include "audio_tuner.h"
 #include "tuner_gfx.h"
 #include "flappy_game.h"
+#include "tetris_game.h"
 
 #define SCREEN_W                LCD_HOR_RES_MAX
 #define SCREEN_H                LCD_VER_RES_MAX
@@ -56,7 +57,8 @@
 #define PERF_PRINT_PERIOD_MS    1000
 #define AUDIO_PAGE_MODE         2
 #define GAME_PAGE_MODE          3
-#define PAGE_MODE_COUNT         4
+#define TETRIS_PAGE_MODE        4
+#define PAGE_MODE_COUNT         5
 #define AUDIO_RENDER_INTERVAL_MS 33
 #define AUDIO_WAVE_COLUMNS      96
 #define AUDIO_WAVE_WINDOW_SAMPLES 512
@@ -128,7 +130,7 @@ static float rendered_dancer_angle;
 static float rendered_dancer_view_y;
 static rt_tick_t last_render_ms;
 
-/* 0 = doge (2D), 1 = dancer carousel (3D), 2 = audio, 3 = pitch game. */
+/* 0 = doge, 1 = dancer, 2 = audio, 3 = pitch game, 4 = voice Tetris. */
 static int image_mode = 0;
 static float dancer_angle = 0.0f;     /* carousel base rotation */
 static float dancer_view_y = 80.0f; /* shared 3D viewpoint above the ring */
@@ -145,12 +147,14 @@ static const char *image_mode_name(int mode)
     if (mode == 1) return "dancer (3D)";
     if (mode == AUDIO_PAGE_MODE) return "audio waveform";
     if (mode == GAME_PAGE_MODE) return "pitch flappy";
+    if (mode == TETRIS_PAGE_MODE) return "voice tetris";
     return "doge (2D)";
 }
 
 static rt_bool_t mode_has_audio(int mode)
 {
-    return (mode == AUDIO_PAGE_MODE || mode == GAME_PAGE_MODE) ? RT_TRUE : RT_FALSE;
+    return (mode == AUDIO_PAGE_MODE || mode == GAME_PAGE_MODE
+            || mode == TETRIS_PAGE_MODE) ? RT_TRUE : RT_FALSE;
 }
 
 static rt_bool_t mode_is_display_only(int mode)
@@ -174,6 +178,7 @@ static void reset_page_states(void)
     audio_wave_reset();
     audio_tuner_reset();
     flappy_game_reset();
+    tetris_game_reset();
 }
 
 static void switch_image_mode(int new_mode);
@@ -607,9 +612,13 @@ static void render_page_to_buf(uint8_t *fb)
                           SCREEN_W - 10, 23, 220, 40, 40);
         }
     }
-    else
+    else if (image_mode == GAME_PAGE_MODE)
     {
         flappy_game_render(&render_buf);
+    }
+    else
+    {
+        tetris_game_render(&render_buf);
     }
 
     /* 3) Submit the list. */
@@ -693,7 +702,7 @@ static void render_slide_frame(int offset)
     int16_t new_x = (int16_t)(SCREEN_W - offset);
     rt_err_t err;
 
-    /* All four pages move left in the cyclic doge -> dancer -> audio -> game order. */
+    /* All five pages move left in the cyclic doge -> dancer -> audio -> game -> tetris order. */
 
     render_buf.cf = EPIC_COLOR_RGB888;
     render_buf.data = page_slide_fb;
@@ -984,6 +993,11 @@ static void gesture_loop(void)
             flappy_game_reset();
             dirty = RT_TRUE;
         }
+        if (image_mode == TETRIS_PAGE_MODE && key2.stable && !key2_last)
+        {
+            tetris_game_reset();
+            dirty = RT_TRUE;
+        }
         key2_last = key2.stable;
 
         if (count == 2)
@@ -1267,6 +1281,10 @@ static void gesture_loop(void)
         {
             flappy_game_update();
         }
+        else if (image_mode == TETRIS_PAGE_MODE)
+        {
+            tetris_game_update();
+        }
 
         if (mode_has_audio(image_mode)
                 && (rt_tick_get_millisecond() - last_render_ms) >= AUDIO_RENDER_INTERVAL_MS)
@@ -1333,11 +1351,12 @@ int main(int argc, char *argv[])
     uint8_t pixel_align = 1;
 
     rt_kprintf("EPIC picture transform demo (render list mode, single-touch panel)\n");
-    rt_kprintf("KEY1: slide doge -> dancer -> audio -> pitch game -> doge; states reset\n");
+    rt_kprintf("KEY1: slide doge -> dancer -> audio -> pitch game -> tetris -> doge; states reset\n");
     rt_kprintf("doge: drag=move, KEY2 left/right=rotate, KEY2 up/down=zoom\n");
     rt_kprintf("dancer: 6-card ring, left/right = rotate, up/down = viewpoint\n");
     rt_kprintf("audio: live waveform, RMS and A4=440Hz tuner (65-1000Hz)\n");
     rt_kprintf("game: pitch 110-880Hz controls height, silence falls, KEY2 retry\n");
+    rt_kprintf("tetris: C#3 rotate, E3 left, G#3 right, B3 down, KEY2 retry\n");
 
     lcd_dev = open_lcd(&pixel_align, RENDER_BUF_CF);
     if (lcd_dev == RT_NULL)

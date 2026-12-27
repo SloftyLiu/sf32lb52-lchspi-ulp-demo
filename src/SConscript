@@ -3,7 +3,7 @@ Import('rtconfig')
 from building import *
 
 cwd = GetCurrentDir()
-src = ['main.c', 'ft6146_mt.c', 'lcd.c', 'audio_wave.c', 'audio_tuner.c', 'tuner_gfx.c', 'flappy_game.c']
+src = ['main.c', 'ft6146_mt.c', 'lcd.c', 'audio_wave.c', 'audio_tuner.c', 'tuner_gfx.c', 'flappy_game.c', 'tetris_game.c']
 
 CPPPATH = [cwd, str(Dir('#'))]
 
