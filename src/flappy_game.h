@@ -2,6 +2,9 @@
 #define __FLAPPY_GAME_H__
 
 #include "drv_epic.h"
+#include "page.h"
+
+extern const page_ops_t flappy_page;
 
 void flappy_game_reset(void);
 void flappy_game_update(void);

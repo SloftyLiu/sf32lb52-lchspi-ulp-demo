@@ -5,6 +5,7 @@
 #include "drv_epic.h"
 #include "audio_wave.h"
 #include "audio_tuner.h"
+#include "gfx_common.h"
 #include "flappy_game.h"
 
 #define GAME_SCREEN_W             390
@@ -57,48 +58,6 @@ static int silence_ms;
 static rt_bool_t sound_active;
 static int16_t sound_pcm[GAME_SOUND_SAMPLES];
 
-static const uint8_t font5x7[][7] =
-{
-    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}, /* 0 */
-    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}, /* 1 */
-    {0x0E,0x11,0x01,0x02,0x04,0x08,0x1F}, /* 2 */
-    {0x1F,0x02,0x04,0x02,0x01,0x11,0x0E}, /* 3 */
-    {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}, /* 4 */
-    {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E}, /* 5 */
-    {0x06,0x08,0x10,0x1E,0x11,0x11,0x0E}, /* 6 */
-    {0x1F,0x01,0x02,0x04,0x08,0x08,0x08}, /* 7 */
-    {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}, /* 8 */
-    {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C}, /* 9 */
-    {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}, /* A */
-    {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E}, /* B */
-    {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E}, /* C */
-    {0x1E,0x11,0x11,0x11,0x11,0x11,0x1E}, /* D */
-    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}, /* E */
-    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10}, /* F */
-    {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F}, /* G */
-    {0x11,0x11,0x11,0x1F,0x11,0x11,0x11}, /* H */
-    {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E}, /* I */
-    {0x07,0x02,0x02,0x02,0x12,0x12,0x0C}, /* J */
-    {0x11,0x12,0x14,0x18,0x14,0x12,0x11}, /* K */
-    {0x10,0x10,0x10,0x10,0x10,0x10,0x1F}, /* L */
-    {0x11,0x1B,0x15,0x15,0x11,0x11,0x11}, /* M */
-    {0x11,0x19,0x15,0x13,0x11,0x11,0x11}, /* N */
-    {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}, /* O */
-    {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10}, /* P */
-    {0x0E,0x11,0x11,0x11,0x15,0x12,0x0D}, /* Q */
-    {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11}, /* R */
-    {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}, /* S */
-    {0x1F,0x04,0x04,0x04,0x04,0x04,0x04}, /* T */
-    {0x11,0x11,0x11,0x11,0x11,0x11,0x0E}, /* U */
-    {0x11,0x11,0x11,0x11,0x11,0x0A,0x04}, /* V */
-    {0x11,0x11,0x11,0x15,0x15,0x15,0x0A}, /* W */
-    {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}, /* X */
-    {0x11,0x11,0x0A,0x04,0x04,0x04,0x04}, /* Y */
-    {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F}, /* Z */
-    {0x00,0x00,0x00,0x1F,0x00,0x00,0x00}, /* - */
-    {0x00,0x00,0x00,0x00,0x00,0x00,0x00}, /* space */
-};
-
 static const char *const bird_sprite[GAME_BIRD_H / 2] =
 {
     ".......KKKKKK.......",
@@ -127,99 +86,6 @@ static const char *const wing_sprite[6] =
     "KCCCCK..",
     ".KKKK...",
 };
-
-static void game_fill_rect(drv_epic_render_buf *render_buf,
-                           int x0, int y0, int x1, int y1,
-                           uint8_t r, uint8_t g, uint8_t b)
-{
-    drv_epic_operation *o;
-
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 >= GAME_SCREEN_W) x1 = GAME_SCREEN_W - 1;
-    if (y1 >= GAME_SCREEN_H) y1 = GAME_SCREEN_H - 1;
-    if (x1 < x0 || y1 < y0) return;
-
-    o = drv_epic_alloc_op(render_buf);
-    RT_ASSERT(o != RT_NULL);
-    o->op = DRV_EPIC_DRAW_FILL;
-    o->clip_area.x0 = x0;
-    o->clip_area.y0 = y0;
-    o->clip_area.x1 = x1;
-    o->clip_area.y1 = y1;
-    HAL_EPIC_LayerConfigInit(&o->mask);
-    o->desc.fill.r = r;
-    o->desc.fill.g = g;
-    o->desc.fill.b = b;
-    o->desc.fill.opa = 255;
-    drv_epic_commit_op(o);
-}
-
-static const uint8_t *glyph_for(char c)
-{
-    if (c >= '0' && c <= '9') return font5x7[c - '0'];
-    if (c >= 'A' && c <= 'Z') return font5x7[10 + c - 'A'];
-    if (c == '-') return font5x7[36];
-    return font5x7[37];
-}
-
-static void draw_text(drv_epic_render_buf *render_buf, const char *text,
-                      int center_x, int y, int scale,
-                      uint8_t r, uint8_t g, uint8_t b)
-{
-    int count = 0;
-    int x;
-    int index;
-
-    while (text[count]) count++;
-    x = center_x - (count * 6 - 1) * scale / 2;
-    for (index = 0; index < count; index++)
-    {
-        const uint8_t *glyph = glyph_for(text[index]);
-        int row;
-
-        for (row = 0; row < 7; row++)
-        {
-            int col = 0;
-
-            while (col < 5)
-            {
-                int end;
-
-                if (!(glyph[row] & (1u << (4 - col))))
-                {
-                    col++;
-                    continue;
-                }
-                end = col + 1;
-                while (end < 5 && (glyph[row] & (1u << (4 - end)))) end++;
-                game_fill_rect(render_buf,
-                               x + col * scale, y + row * scale,
-                               x + end * scale - 1, y + (row + 1) * scale - 1,
-                               r, g, b);
-                col = end;
-            }
-        }
-        x += 6 * scale;
-    }
-}
-
-static int score_text(uint32_t value, char *out)
-{
-    char reverse[10];
-    int count = 0;
-    int i;
-
-    do
-    {
-        reverse[count++] = (char)('0' + value % 10u);
-        value /= 10u;
-    }
-    while (value && count < (int)sizeof(reverse));
-    for (i = 0; i < count; i++) out[i] = reverse[count - 1 - i];
-    out[count] = '\0';
-    return count;
-}
 
 static int random_gap_center(void)
 {
@@ -429,38 +295,38 @@ void flappy_game_update(void)
 
 static void draw_cloud(drv_epic_render_buf *render_buf, int x, int y)
 {
-    game_fill_rect(render_buf, x + 12, y, x + 42, y + 10, 215, 242, 245);
-    game_fill_rect(render_buf, x + 24, y - 10, x + 34, y + 5, 215, 242, 245);
-    game_fill_rect(render_buf, x, y + 10, x + 58, y + 20, 215, 242, 245);
+    gfx_fill_rect(render_buf, x + 12, y, x + 42, y + 10, 215, 242, 245);
+    gfx_fill_rect(render_buf, x + 24, y - 10, x + 34, y + 5, 215, 242, 245);
+    gfx_fill_rect(render_buf, x, y + 10, x + 58, y + 20, 215, 242, 245);
 }
 
 static void draw_pipe_body(drv_epic_render_buf *render_buf,
                            int x, int y0, int y1)
 {
-    game_fill_rect(render_buf, x + 3, y0, x + GAME_PIPE_WIDTH - 4, y1,
+    gfx_fill_rect(render_buf, x + 3, y0, x + GAME_PIPE_WIDTH - 4, y1,
                    35, 105, 37);
-    game_fill_rect(render_buf, x + 6, y0, x + GAME_PIPE_WIDTH - 8, y1,
+    gfx_fill_rect(render_buf, x + 6, y0, x + GAME_PIPE_WIDTH - 8, y1,
                    83, 185, 55);
-    game_fill_rect(render_buf, x + 9, y0, x + 14, y1, 174, 237, 105);
-    game_fill_rect(render_buf, x + 15, y0, x + 21, y1, 127, 218, 77);
-    game_fill_rect(render_buf, x + GAME_PIPE_WIDTH - 16, y0,
+    gfx_fill_rect(render_buf, x + 9, y0, x + 14, y1, 174, 237, 105);
+    gfx_fill_rect(render_buf, x + 15, y0, x + 21, y1, 127, 218, 77);
+    gfx_fill_rect(render_buf, x + GAME_PIPE_WIDTH - 16, y0,
                    x + GAME_PIPE_WIDTH - 11, y1, 48, 139, 43);
 }
 
 static void draw_pipe_cap(drv_epic_render_buf *render_buf,
                           int x, int y0, int y1)
 {
-    game_fill_rect(render_buf, x, y0, x + GAME_PIPE_WIDTH - 1, y1,
+    gfx_fill_rect(render_buf, x, y0, x + GAME_PIPE_WIDTH - 1, y1,
                    35, 105, 37);
-    game_fill_rect(render_buf, x + 3, y0 + 3,
+    gfx_fill_rect(render_buf, x + 3, y0 + 3,
                    x + GAME_PIPE_WIDTH - 4, y1 - 3, 83, 185, 55);
-    game_fill_rect(render_buf, x + 7, y0 + 4, x + 14, y1 - 4,
+    gfx_fill_rect(render_buf, x + 7, y0 + 4, x + 14, y1 - 4,
                    174, 237, 105);
-    game_fill_rect(render_buf, x + 15, y0 + 4, x + 22, y1 - 4,
+    gfx_fill_rect(render_buf, x + 15, y0 + 4, x + 22, y1 - 4,
                    127, 218, 77);
-    game_fill_rect(render_buf, x + GAME_PIPE_WIDTH - 13, y0 + 4,
+    gfx_fill_rect(render_buf, x + GAME_PIPE_WIDTH - 13, y0 + 4,
                    x + GAME_PIPE_WIDTH - 8, y1 - 4, 48, 139, 43);
-    game_fill_rect(render_buf, x + 3, y0 + 2,
+    gfx_fill_rect(render_buf, x + 3, y0 + 2,
                    x + GAME_PIPE_WIDTH - 4, y0 + 4, 144, 220, 86);
 }
 
@@ -519,7 +385,7 @@ static void draw_pixel_sprite(drv_epic_render_buf *render_buf,
             }
             while (end < max_cols && line[end] == code) end++;
             bird_color(code, &r, &g, &b);
-            game_fill_rect(render_buf,
+            gfx_fill_rect(render_buf,
                            x + col * 2, y + row * 2,
                            x + end * 2 - 1, y + row * 2 + 1, r, g, b);
             col = end;
@@ -552,17 +418,17 @@ static void draw_ground(drv_epic_render_buf *render_buf)
 {
     int x;
 
-    game_fill_rect(render_buf, 0, GAME_GROUND_Y,
+    gfx_fill_rect(render_buf, 0, GAME_GROUND_Y,
                    GAME_SCREEN_W - 1, GAME_SCREEN_H - 1, 222, 216, 149);
-    game_fill_rect(render_buf, 0, GAME_GROUND_Y,
+    gfx_fill_rect(render_buf, 0, GAME_GROUND_Y,
                    GAME_SCREEN_W - 1, GAME_GROUND_Y + 3, 77, 112, 45);
-    game_fill_rect(render_buf, 0, GAME_GROUND_Y + 4,
+    gfx_fill_rect(render_buf, 0, GAME_GROUND_Y + 4,
                    GAME_SCREEN_W - 1, GAME_GROUND_Y + 11, 143, 201, 75);
-    game_fill_rect(render_buf, 0, GAME_GROUND_Y + 12,
+    gfx_fill_rect(render_buf, 0, GAME_GROUND_Y + 12,
                    GAME_SCREEN_W - 1, GAME_GROUND_Y + 15, 230, 239, 154);
     for (x = 0; x < GAME_SCREEN_W; x += 24)
     {
-        game_fill_rect(render_buf, x, GAME_GROUND_Y + 16,
+        gfx_fill_rect(render_buf, x, GAME_GROUND_Y + 16,
                        x + 11, GAME_GROUND_Y + 19, 202, 194, 124);
     }
 }
@@ -572,7 +438,7 @@ void flappy_game_render(drv_epic_render_buf *render_buf)
     char text[12];
     int i;
 
-    game_fill_rect(render_buf, 0, 0, GAME_SCREEN_W - 1, GAME_SCREEN_H - 1,
+    gfx_fill_rect(render_buf, 0, 0, GAME_SCREEN_W - 1, GAME_SCREEN_H - 1,
                    82, 192, 220);
     draw_cloud(render_buf, 30, 90);
     draw_cloud(render_buf, 280, 150);
@@ -582,39 +448,57 @@ void flappy_game_render(drv_epic_render_buf *render_buf)
 
     if (game_state == GAME_READY)
     {
-        draw_text(render_buf, "SING TO FLY", GAME_SCREEN_W / 2 + 2, 10,
+        gfx_draw_text(render_buf, "SING TO FLY", GAME_SCREEN_W / 2 + 2, 10,
                   3, 45, 85, 90);
-        draw_text(render_buf, "SING TO FLY", GAME_SCREEN_W / 2, 8,
+        gfx_draw_text(render_buf, "SING TO FLY", GAME_SCREEN_W / 2, 8,
                   3, 255, 238, 110);
-        draw_text(render_buf, "110-880 HZ", GAME_SCREEN_W / 2, 38,
+        gfx_draw_text(render_buf, "110-880 HZ", GAME_SCREEN_W / 2, 38,
                   2, 255, 255, 255);
     }
     else if (game_state == GAME_RUNNING)
     {
-        score_text(game_score, text);
-        draw_text(render_buf, text, GAME_SCREEN_W / 2 + 2, 8,
+        gfx_uint_to_text(game_score, text);
+        gfx_draw_text(render_buf, text, GAME_SCREEN_W / 2 + 2, 8,
                   5, 55, 80, 75);
-        draw_text(render_buf, text, GAME_SCREEN_W / 2, 6,
+        gfx_draw_text(render_buf, text, GAME_SCREEN_W / 2, 6,
                   5, 255, 255, 255);
     }
     else
     {
-        draw_text(render_buf, "GAME OVER", GAME_SCREEN_W / 2 + 2, 62,
+        gfx_draw_text(render_buf, "GAME OVER", GAME_SCREEN_W / 2 + 2, 62,
                   4, 70, 75, 65);
-        draw_text(render_buf, "GAME OVER", GAME_SCREEN_W / 2, 60,
+        gfx_draw_text(render_buf, "GAME OVER", GAME_SCREEN_W / 2, 60,
                   4, 255, 235, 110);
-        score_text(game_score, text);
-        draw_text(render_buf, text, GAME_SCREEN_W / 2 + 2, 112,
+        gfx_uint_to_text(game_score, text);
+        gfx_draw_text(render_buf, text, GAME_SCREEN_W / 2 + 2, 112,
                   5, 55, 80, 75);
-        draw_text(render_buf, text, GAME_SCREEN_W / 2, 110,
+        gfx_draw_text(render_buf, text, GAME_SCREEN_W / 2, 110,
                   5, 255, 255, 255);
-        draw_text(render_buf, "KEY2 RETRY", GAME_SCREEN_W / 2, 160,
+        gfx_draw_text(render_buf, "KEY2 RETRY", GAME_SCREEN_W / 2, 160,
                   2, 255, 255, 255);
     }
 
     /* A small live audio indicator: green while pitch is controlling flight. */
-    game_fill_rect(render_buf, GAME_SCREEN_W - 18, 12,
-                   GAME_SCREEN_W - 11, 19,
-                   sound_active ? 40 : 180, sound_active ? 230 : 180,
-                   sound_active ? 90 : 180);
+    gfx_fill_rect(render_buf, GAME_SCREEN_W - 18, 12,
+                  GAME_SCREEN_W - 11, 19,
+                  sound_active ? 40 : 180, sound_active ? 230 : 180,
+                  sound_active ? 90 : 180);
 }
+
+static rt_bool_t flappy_page_update(const input_state_t *input, rt_tick_t now)
+{
+    (void)now;
+    if (input->key2_pressed) flappy_game_reset();
+    flappy_game_update();
+    return input->key2_pressed;
+}
+
+const page_ops_t flappy_page =
+{
+    .name = "pitch flappy",
+    .reset = flappy_game_reset,
+    .update = flappy_page_update,
+    .render = flappy_game_render,
+    .flags = PAGE_FLAG_USES_MIC | PAGE_FLAG_USES_PITCH,
+    .render_interval_ms = 33,
+};
