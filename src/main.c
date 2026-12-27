@@ -20,6 +20,7 @@
 #include "audio_wave.h"
 #include "audio_tuner.h"
 #include "tuner_gfx.h"
+#include "flappy_game.h"
 
 #define SCREEN_W                LCD_HOR_RES_MAX
 #define SCREEN_H                LCD_VER_RES_MAX
@@ -54,7 +55,8 @@
 #define CAROUSEL_CLIP_Y1        (SCREEN_H - 50)
 #define PERF_PRINT_PERIOD_MS    1000
 #define AUDIO_PAGE_MODE         2
-#define PAGE_MODE_COUNT         3
+#define GAME_PAGE_MODE          3
+#define PAGE_MODE_COUNT         4
 #define AUDIO_RENDER_INTERVAL_MS 33
 #define AUDIO_WAVE_COLUMNS      96
 #define AUDIO_WAVE_WINDOW_SAMPLES 512
@@ -126,7 +128,7 @@ static float rendered_dancer_angle;
 static float rendered_dancer_view_y;
 static rt_tick_t last_render_ms;
 
-/* 0 = doge (2D), 1 = dancer carousel (3D), 2 = microphone waveform. */
+/* 0 = doge (2D), 1 = dancer carousel (3D), 2 = audio, 3 = pitch game. */
 static int image_mode = 0;
 static float dancer_angle = 0.0f;     /* carousel base rotation */
 static float dancer_view_y = 80.0f; /* shared 3D viewpoint above the ring */
@@ -142,7 +144,18 @@ static const char *image_mode_name(int mode)
 {
     if (mode == 1) return "dancer (3D)";
     if (mode == AUDIO_PAGE_MODE) return "audio waveform";
+    if (mode == GAME_PAGE_MODE) return "pitch flappy";
     return "doge (2D)";
+}
+
+static rt_bool_t mode_has_audio(int mode)
+{
+    return (mode == AUDIO_PAGE_MODE || mode == GAME_PAGE_MODE) ? RT_TRUE : RT_FALSE;
+}
+
+static rt_bool_t mode_is_display_only(int mode)
+{
+    return mode_has_audio(mode);
 }
 
 static void reset_page_states(void)
@@ -160,6 +173,7 @@ static void reset_page_states(void)
     last_tuner_analysis_ms = 0;
     audio_wave_reset();
     audio_tuner_reset();
+    flappy_game_reset();
 }
 
 static void switch_image_mode(int new_mode);
@@ -389,7 +403,7 @@ static void render_page_to_buf(uint8_t *fb)
             drv_epic_commit_op(o);
         }
     }
-    else
+    else if (image_mode == AUDIO_PAGE_MODE)
     {
         int32_t sum = 0;
         int32_t mean = 0;
@@ -593,6 +607,10 @@ static void render_page_to_buf(uint8_t *fb)
                           SCREEN_W - 10, 23, 220, 40, 40);
         }
     }
+    else
+    {
+        flappy_game_render(&render_buf);
+    }
 
     /* 3) Submit the list. */
     rt_memset(&msg, 0, sizeof(msg));
@@ -675,7 +693,7 @@ static void render_slide_frame(int offset)
     int16_t new_x = (int16_t)(SCREEN_W - offset);
     rt_err_t err;
 
-    /* All three pages move left in the cyclic doge -> dancer -> audio order. */
+    /* All four pages move left in the cyclic doge -> dancer -> audio -> game order. */
 
     render_buf.cf = EPIC_COLOR_RGB888;
     render_buf.data = page_slide_fb;
@@ -721,7 +739,7 @@ static void switch_image_mode(int new_mode)
 
     /* Preserve the current page as the animation's outgoing frame. */
     render_page_to_buf(carousel_fb);
-    if (old_mode == AUDIO_PAGE_MODE)
+    if (mode_has_audio(old_mode))
     {
         audio_wave_stop();
     }
@@ -767,7 +785,7 @@ static void switch_image_mode(int new_mode)
     rendered_dancer_angle = dancer_angle;
     rendered_dancer_view_y = dancer_view_y;
     last_render_ms = rt_tick_get_millisecond();
-    if (image_mode == AUDIO_PAGE_MODE)
+    if (mode_has_audio(image_mode))
     {
         audio_wave_start();
     }
@@ -912,10 +930,12 @@ static void gesture_loop(void)
     struct key_state key1;
     struct key_state key2;
     int key1_last;
+    int key2_last;
 
     key_init(&key1, BSP_KEY1_PIN, BSP_KEY1_ACTIVE_HIGH);
     key_init(&key2, BSP_KEY2_PIN, BSP_KEY2_ACTIVE_HIGH);
     key1_last = key1.stable;
+    key2_last = key2.stable;
     last_render_ms = rt_tick_get_millisecond();
     perf_last_ms = last_render_ms;
 
@@ -959,6 +979,12 @@ static void gesture_loop(void)
             dirty = RT_FALSE;
         }
         key1_last = key1.stable;
+        if (image_mode == GAME_PAGE_MODE && key2.stable && !key2_last)
+        {
+            flappy_game_reset();
+            dirty = RT_TRUE;
+        }
+        key2_last = key2.stable;
 
         if (count == 2)
         {
@@ -972,7 +998,7 @@ static void gesture_loop(void)
                 print_state("two fingers down");
             }
 
-            if (prev_both && image_mode != AUDIO_PAGE_MODE)
+            if (prev_both && !mode_is_display_only(image_mode))
             {
                 /* Finger pair geometry before/after this poll. */
                 float m0x = (prev[0].x + prev[1].x) * 0.5f;
@@ -1062,9 +1088,9 @@ static void gesture_loop(void)
             rt_uint16_t x = cur[slot].x;
             rt_uint16_t y = cur[slot].y;
 
-            if (image_mode == AUDIO_PAGE_MODE)
+            if (mode_is_display_only(image_mode))
             {
-                /* The audio page is display-only; ignore one-finger drags. */
+                /* Audio and game pages ignore one-finger drags. */
                 single_x = x;
                 single_y = y;
                 single_down = RT_TRUE;
@@ -1227,7 +1253,7 @@ static void gesture_loop(void)
             dirty = RT_TRUE;
         }
 
-        if (image_mode == AUDIO_PAGE_MODE
+        if (mode_has_audio(image_mode)
                 && (rt_tick_get_millisecond() - last_tuner_analysis_ms)
                 >= TUNER_ANALYSIS_INTERVAL_MS)
         {
@@ -1237,7 +1263,12 @@ static void gesture_loop(void)
             dirty = RT_TRUE;
         }
 
-        if (image_mode == AUDIO_PAGE_MODE
+        if (image_mode == GAME_PAGE_MODE)
+        {
+            flappy_game_update();
+        }
+
+        if (mode_has_audio(image_mode)
                 && (rt_tick_get_millisecond() - last_render_ms) >= AUDIO_RENDER_INTERVAL_MS)
         {
             dirty = RT_TRUE;
@@ -1302,10 +1333,11 @@ int main(int argc, char *argv[])
     uint8_t pixel_align = 1;
 
     rt_kprintf("EPIC picture transform demo (render list mode, single-touch panel)\n");
-    rt_kprintf("KEY1: slide doge -> dancer -> audio waveform -> doge; states reset\n");
+    rt_kprintf("KEY1: slide doge -> dancer -> audio -> pitch game -> doge; states reset\n");
     rt_kprintf("doge: drag=move, KEY2 left/right=rotate, KEY2 up/down=zoom\n");
     rt_kprintf("dancer: 6-card ring, left/right = rotate, up/down = viewpoint\n");
     rt_kprintf("audio: live waveform, RMS and A4=440Hz tuner (65-1000Hz)\n");
+    rt_kprintf("game: pitch 110-880Hz controls height, silence falls, KEY2 retry\n");
 
     lcd_dev = open_lcd(&pixel_align, RENDER_BUF_CF);
     if (lcd_dev == RT_NULL)
