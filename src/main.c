@@ -17,6 +17,7 @@
 #include "doge_image.h"
 #include "dancer_carousel_image.h"
 #include "cpu_usage_profiler.h"
+#include "audio_wave.h"
 
 #define SCREEN_W                LCD_HOR_RES_MAX
 #define SCREEN_H                LCD_VER_RES_MAX
@@ -50,6 +51,18 @@
 #define CAROUSEL_CLIP_Y0        100
 #define CAROUSEL_CLIP_Y1        (SCREEN_H - 50)
 #define PERF_PRINT_PERIOD_MS    1000
+#define AUDIO_PAGE_MODE         2
+#define PAGE_MODE_COUNT         3
+#define AUDIO_RENDER_INTERVAL_MS 33
+#define AUDIO_WAVE_COLUMNS      96
+#define AUDIO_WAVE_WINDOW_SAMPLES 512
+#define AUDIO_WAVE_CENTER_Y     220
+#define AUDIO_WAVE_AMPLITUDE    125
+#define AUDIO_WAVE_NOISE_GATE   180
+#define AUDIO_LEVEL_X0          24
+#define AUDIO_LEVEL_X1          (SCREEN_W - 25)
+#define AUDIO_LEVEL_Y0          406
+#define AUDIO_LEVEL_Y1          419
 
 /* Both doge and the dancer carousel render into the full-frame PSRAM buffer. */
 #define RENDER_BUF_CF           RTGRAPHIC_PIXEL_FORMAT_RGB888
@@ -105,10 +118,22 @@ static float rendered_dancer_angle;
 static float rendered_dancer_view_y;
 static rt_tick_t last_render_ms;
 
-/* 0 = doge (2D transform), 1 = 6-card dancer carousel (3D). */
+/* 0 = doge (2D), 1 = dancer carousel (3D), 2 = microphone waveform. */
 static int image_mode = 0;
 static float dancer_angle = 0.0f;     /* carousel base rotation */
 static float dancer_view_y = 80.0f; /* shared 3D viewpoint above the ring */
+
+static int16_t audio_pcm[AUDIO_WAVE_WINDOW_SAMPLES];
+static float audio_gain = 1.0f;
+static float audio_level;
+static float audio_peak_level;
+
+static const char *image_mode_name(int mode)
+{
+    if (mode == 1) return "dancer (3D)";
+    if (mode == AUDIO_PAGE_MODE) return "audio waveform";
+    return "doge (2D)";
+}
 
 static void reset_page_states(void)
 {
@@ -118,6 +143,10 @@ static void reset_page_states(void)
     img_angle = 0.0f;
     dancer_angle = 0.0f;
     dancer_view_y = 80.0f;
+    audio_gain = 1.0f;
+    audio_level = 0.0f;
+    audio_peak_level = 0.0f;
+    audio_wave_reset();
 }
 
 static void switch_image_mode(int new_mode);
@@ -145,6 +174,32 @@ static void render_buf_done_cb(drv_epic_render_list_t rl, EPIC_LayerConfigTypeDe
     rt_sem_release(&render_done_sema);
 }
 
+static void add_fill_rect(drv_epic_render_buf *render_buf,
+                          int16_t x0, int16_t y0, int16_t x1, int16_t y1,
+                          uint8_t r, uint8_t g, uint8_t b)
+{
+    drv_epic_operation *o;
+
+    if (x1 < x0 || y1 < y0)
+    {
+        return;
+    }
+
+    o = drv_epic_alloc_op(render_buf);
+    RT_ASSERT(o != NULL);
+    o->op = DRV_EPIC_DRAW_FILL;
+    o->clip_area.x0 = x0;
+    o->clip_area.y0 = y0;
+    o->clip_area.x1 = x1;
+    o->clip_area.y1 = y1;
+    HAL_EPIC_LayerConfigInit(&o->mask);
+    o->desc.fill.r = r;
+    o->desc.fill.g = g;
+    o->desc.fill.b = b;
+    o->desc.fill.opa = 255;
+    drv_epic_commit_op(o);
+}
+
 static void render_page_to_buf(uint8_t *fb)
 {
     drv_epic_render_buf render_buf;
@@ -166,16 +221,7 @@ static void render_page_to_buf(uint8_t *fb)
     (void)ow_area;
 
     /* 1) Clear the whole screen to black. */
-    o = drv_epic_alloc_op(&render_buf);
-    RT_ASSERT(o != NULL);
-    o->op = DRV_EPIC_DRAW_FILL;
-    o->clip_area = screen_area;
-    HAL_EPIC_LayerConfigInit(&o->mask);
-    o->desc.fill.r = 0;
-    o->desc.fill.g = 0;
-    o->desc.fill.b = 0;
-    o->desc.fill.opa = 255;
-    drv_epic_commit_op(o);
+    add_fill_rect(&render_buf, 0, 0, SCREEN_W - 1, SCREEN_H - 1, 0, 0, 0);
 
     /* 2) Draw the picture(s) on top. */
     if (image_mode == 0)
@@ -210,7 +256,7 @@ static void render_page_to_buf(uint8_t *fb)
         img->transform_cfg.v_mirror = 0;
         drv_epic_commit_op(o);
     }
-    else
+    else if (image_mode == 1)
     {
         float angles[CAROUSEL_COUNT];
         int order[CAROUSEL_COUNT];
@@ -298,6 +344,160 @@ static void render_page_to_buf(uint8_t *fb)
             drv_epic_commit_op(o);
         }
     }
+    else
+    {
+        int32_t sum = 0;
+        int32_t mean = 0;
+        int32_t peak = 0;
+        uint64_t sum_sq = 0;
+        rt_bool_t have_samples;
+        float level;
+        int i;
+        int col;
+
+        have_samples = audio_wave_get_recent(audio_pcm, AUDIO_WAVE_WINDOW_SAMPLES);
+        if (have_samples)
+        {
+            for (i = 0; i < AUDIO_WAVE_WINDOW_SAMPLES; i++)
+            {
+                sum += audio_pcm[i];
+            }
+            mean = sum / AUDIO_WAVE_WINDOW_SAMPLES;
+        }
+
+        for (i = 0; i < AUDIO_WAVE_WINDOW_SAMPLES; i++)
+        {
+            int32_t centered = have_samples ? (int32_t)audio_pcm[i] - mean : 0;
+            int32_t magnitude = centered >= 0 ? centered : -centered;
+
+            if (magnitude > peak)
+            {
+                peak = magnitude;
+            }
+            sum_sq += (uint64_t)((int64_t)centered * (int64_t)centered);
+        }
+
+        if (have_samples)
+        {
+            float target_gain = 12000.0f / (float)(peak > 0 ? peak : 1);
+
+            if (target_gain < 0.5f) target_gain = 0.5f;
+            if (target_gain > 16.0f) target_gain = 16.0f;
+            if (target_gain < audio_gain)
+            {
+                audio_gain += (target_gain - audio_gain) * 0.35f;
+            }
+            else
+            {
+                audio_gain += (target_gain - audio_gain) * 0.03f;
+            }
+        }
+        else
+        {
+            audio_gain = 1.0f;
+        }
+
+        /* A faint center guide makes silence visible as a deliberate flat line. */
+        add_fill_rect(&render_buf, 8, AUDIO_WAVE_CENTER_Y,
+                      SCREEN_W - 9, AUDIO_WAVE_CENTER_Y, 0, 45, 45);
+
+        for (col = 0; col < AUDIO_WAVE_COLUMNS; col++)
+        {
+            int start = col * AUDIO_WAVE_WINDOW_SAMPLES / AUDIO_WAVE_COLUMNS;
+            int end = (col + 1) * AUDIO_WAVE_WINDOW_SAMPLES / AUDIO_WAVE_COLUMNS;
+            int32_t min_value = 0;
+            int32_t max_value = 0;
+            int16_t x0 = (int16_t)(3 + col * 4);
+            int16_t top = AUDIO_WAVE_CENTER_Y;
+            int16_t bottom = AUDIO_WAVE_CENTER_Y + 1;
+
+            if (have_samples && peak >= AUDIO_WAVE_NOISE_GATE)
+            {
+                min_value = 32767;
+                max_value = -32768;
+                for (i = start; i < end; i++)
+                {
+                    int32_t centered = (int32_t)audio_pcm[i] - mean;
+                    int32_t value = (int32_t)(centered * audio_gain);
+
+                    if (value > 32767) value = 32767;
+                    if (value < -32768) value = -32768;
+                    if (value < min_value) min_value = value;
+                    if (value > max_value) max_value = value;
+                }
+
+                top = (int16_t)(AUDIO_WAVE_CENTER_Y
+                                - max_value * AUDIO_WAVE_AMPLITUDE / 32768);
+                bottom = (int16_t)(AUDIO_WAVE_CENTER_Y
+                                   - min_value * AUDIO_WAVE_AMPLITUDE / 32768 + 1);
+                if (top < AUDIO_WAVE_CENTER_Y - AUDIO_WAVE_AMPLITUDE)
+                    top = AUDIO_WAVE_CENTER_Y - AUDIO_WAVE_AMPLITUDE;
+                if (bottom > AUDIO_WAVE_CENTER_Y + AUDIO_WAVE_AMPLITUDE)
+                    bottom = AUDIO_WAVE_CENTER_Y + AUDIO_WAVE_AMPLITUDE;
+                if (bottom <= top) bottom = top + 1;
+            }
+
+            add_fill_rect(&render_buf, x0, top, x0 + 2, bottom,
+                          0, 220, 180);
+        }
+
+        level = sqrtf((float)sum_sq / AUDIO_WAVE_WINDOW_SAMPLES)
+                * audio_gain / 12000.0f;
+        if (!have_samples || peak < AUDIO_WAVE_NOISE_GATE || level < 0.0f)
+        {
+            level = 0.0f;
+        }
+        if (level > 1.0f) level = 1.0f;
+        if (level > audio_level)
+        {
+            audio_level += (level - audio_level) * 0.45f;
+        }
+        else
+        {
+            audio_level += (level - audio_level) * 0.08f;
+        }
+        if (level > audio_peak_level)
+        {
+            audio_peak_level = level;
+        }
+        else
+        {
+            audio_peak_level -= 0.004f;
+            if (audio_peak_level < 0.0f) audio_peak_level = 0.0f;
+        }
+
+        add_fill_rect(&render_buf, AUDIO_LEVEL_X0, AUDIO_LEVEL_Y0,
+                      AUDIO_LEVEL_X1, AUDIO_LEVEL_Y1, 0, 35, 35);
+        if (audio_level > 0.001f)
+        {
+            int width = (int)((AUDIO_LEVEL_X1 - AUDIO_LEVEL_X0 + 1)
+                              * audio_level);
+
+            add_fill_rect(&render_buf, AUDIO_LEVEL_X0, AUDIO_LEVEL_Y0,
+                          AUDIO_LEVEL_X0 + width - 1, AUDIO_LEVEL_Y1,
+                          0, 200, 120);
+        }
+        if (audio_peak_level > 0.001f)
+        {
+            int range = AUDIO_LEVEL_X1 - AUDIO_LEVEL_X0 - 2;
+            int x = AUDIO_LEVEL_X0 + (int)(range * audio_peak_level);
+
+            add_fill_rect(&render_buf, x, AUDIO_LEVEL_Y0 - 2,
+                          x + 2, AUDIO_LEVEL_Y1 + 2, 180, 255, 220);
+        }
+
+        /* Green = capturing, red = microphone open failed. */
+        if (audio_wave_is_running())
+        {
+            add_fill_rect(&render_buf, SCREEN_W - 17, 16,
+                          SCREEN_W - 10, 23, 0, 220, 100);
+        }
+        else
+        {
+            add_fill_rect(&render_buf, SCREEN_W - 17, 16,
+                          SCREEN_W - 10, 23, 220, 40, 40);
+        }
+    }
 
     /* 3) Submit the list. */
     rt_memset(&msg, 0, sizeof(msg));
@@ -370,28 +570,17 @@ static void add_slide_image(drv_epic_render_buf *render_buf, uint8_t *fb,
     drv_epic_commit_op(o);
 }
 
-static void render_slide_frame(int old_mode, int offset)
+static void render_slide_frame(int offset)
 {
     drv_epic_render_buf render_buf;
     drv_epic_render_list_t rl;
     EPIC_AreaTypeDef ow_area;
     EPIC_MsgTypeDef msg;
-    int16_t old_x;
-    int16_t new_x;
+    int16_t old_x = (int16_t)-offset;
+    int16_t new_x = (int16_t)(SCREEN_W - offset);
     rt_err_t err;
 
-    if (old_mode == 0)
-    {
-        /* doge -> dancer: old page left, new page in from the right. */
-        old_x = (int16_t)-offset;
-        new_x = (int16_t)(SCREEN_W - offset);
-    }
-    else
-    {
-        /* dancer -> doge: new page in from the left, old page right. */
-        old_x = (int16_t)offset;
-        new_x = (int16_t)(offset - SCREEN_W);
-    }
+    /* All three pages move left in the cyclic doge -> dancer -> audio order. */
 
     render_buf.cf = EPIC_COLOR_RGB888;
     render_buf.data = page_slide_fb;
@@ -437,6 +626,10 @@ static void switch_image_mode(int new_mode)
 
     /* Preserve the current page as the animation's outgoing frame. */
     render_page_to_buf(carousel_fb);
+    if (old_mode == AUDIO_PAGE_MODE)
+    {
+        audio_wave_stop();
+    }
 
     /* The incoming page is rendered in its default state before sliding in. */
     image_mode = new_mode;
@@ -460,7 +653,7 @@ static void switch_image_mode(int new_mode)
 
         if (offset != last_offset)
         {
-            render_slide_frame(old_mode, offset);
+            render_slide_frame(offset);
             display_frame(page_slide_fb);
             last_offset = offset;
         }
@@ -479,8 +672,12 @@ static void switch_image_mode(int new_mode)
     rendered_dancer_angle = dancer_angle;
     rendered_dancer_view_y = dancer_view_y;
     last_render_ms = rt_tick_get_millisecond();
+    if (image_mode == AUDIO_PAGE_MODE)
+    {
+        audio_wave_start();
+    }
     rt_kprintf("image: %s (slide done, state reset)\n",
-               image_mode ? "dancer (3D)" : "doge (2D)");
+               image_mode_name(image_mode));
 }
 
 static float angle_delta_deg(float a, float b)
@@ -659,7 +856,7 @@ static void gesture_loop(void)
 
         if (key1.stable && !key1_last)
         {
-            switch_image_mode(!image_mode);
+            switch_image_mode((image_mode + 1) % PAGE_MODE_COUNT);
             single_down = RT_FALSE;
             drag_mode = 0;
             mod_acc_x = 0.0f;
@@ -680,7 +877,7 @@ static void gesture_loop(void)
                 print_state("two fingers down");
             }
 
-            if (prev_both)
+            if (prev_both && image_mode != AUDIO_PAGE_MODE)
             {
                 /* Finger pair geometry before/after this poll. */
                 float m0x = (prev[0].x + prev[1].x) * 0.5f;
@@ -770,7 +967,17 @@ static void gesture_loop(void)
             rt_uint16_t x = cur[slot].x;
             rt_uint16_t y = cur[slot].y;
 
-            if (image_mode == 1)
+            if (image_mode == AUDIO_PAGE_MODE)
+            {
+                /* The audio page is display-only; ignore one-finger drags. */
+                single_x = x;
+                single_y = y;
+                single_down = RT_TRUE;
+                drag_mode = 0;
+                mod_acc_x = 0.0f;
+                mod_acc_y = 0.0f;
+            }
+            else if (image_mode == 1)
             {
                 /* Horizontal drag: horizontal 3D rotation.
                    Vertical drag: move the 3D viewpoint up/down. */
@@ -925,6 +1132,12 @@ static void gesture_loop(void)
             dirty = RT_TRUE;
         }
 
+        if (image_mode == AUDIO_PAGE_MODE
+                && (rt_tick_get_millisecond() - last_render_ms) >= AUDIO_RENDER_INTERVAL_MS)
+        {
+            dirty = RT_TRUE;
+        }
+
         if (dirty)
         {
             rt_tick_t now = rt_tick_get_millisecond();
@@ -984,9 +1197,10 @@ int main(int argc, char *argv[])
     uint8_t pixel_align = 1;
 
     rt_kprintf("EPIC picture transform demo (render list mode, single-touch panel)\n");
-    rt_kprintf("KEY1: animated slide switch; page states reset after switching\n");
+    rt_kprintf("KEY1: slide doge -> dancer -> audio waveform -> doge; states reset\n");
     rt_kprintf("doge: drag=move, KEY2 left/right=rotate, KEY2 up/down=zoom\n");
     rt_kprintf("dancer: 6-card ring, left/right = rotate, up/down = viewpoint\n");
+    rt_kprintf("audio: 96-column live microphone waveform and RMS level\n");
 
     lcd_dev = open_lcd(&pixel_align, RENDER_BUF_CF);
     if (lcd_dev == RT_NULL)

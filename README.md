@@ -1,4 +1,4 @@
-# 两张图片：2D 变换 + 六卡 3D 圆环（EPIC GPU render list mode）
+# 三页演示：2D 变换 + 六卡 3D 圆环 + 麦克风波形（EPIC GPU render list mode）
 
 源码路径：`gpu/touch_transform`
 
@@ -9,6 +9,7 @@
 - 模组：SF32LB52-MOD-1-N16R8（SF32LB525UC6，8 MB PSRAM，16 MB NOR）
 - 屏幕：1.85" 390×450 AMOLED，CO5300，QSPI
 - 触摸：FT6146-M00，I2C1（SDA PA33 / SCL PA37），INT PA41，RST PA09
+- 音频：板载 MEMS MIC，模拟输入到 SF32LB52 音频 ADC；本工程使用 16 kHz、单声道、16-bit PCM
 - 充电：AW32001
 - SDK 板级名：`sf32lb52-lchspi-ulp`（官方文档里“黄山派(LCHSPI-ULP)”就对应这个板级）
 
@@ -18,9 +19,9 @@
 - 实测用手指双指操作时，寄存器 `TD_STATUS` 始终是 `1`，只有一个 `id=0` 的点；
 - 官方 openvela / PebbleOS 对这块屏也标注为 one contact。
 
-所以**无法用两个坐标点做连续的双指缩放/旋转**。当前工程有两张图，交互方式不同：
+所以**无法用两个坐标点做连续的双指缩放/旋转**。当前工程包含三个页面：
 
-- **KEY1 短按**：以约 300 ms 的横向滑动动画在 doge（2D）和 dancer（3D）之间切换；doge → dancer 向左滑出，dancer → doge 向右滑出，切页后两页状态恢复默认值
+- **KEY1 短按**：以约 300 ms 的左滑动画按 `doge → dancer → audio → doge` 顺序循环切页，切页后各页状态恢复默认值
 - **doge 图**：
   - 不按按键，单指拖动：移动图片
   - 按住 KEY2，左右拖动：旋转图片（右拖顺时针，左拖逆时针）
@@ -29,6 +30,11 @@
   - 显示 6 张相同图片，绕竖直轴等间隔（60°）排成 3D 圆环；
   - 单指左右拖动：整个圆环横向 3D 旋转（不需要按住 KEY2）；
   - 单指上下拖动：上下调整所有卡片共享的 3D 视点（`vp_y_offset`）；
+- **audio 音频页**：
+  - 进入页面后自动打开板载麦克风，离开时关闭；
+  - 以 96 列青色竖线显示最近 32 ms 的 PCM 最小/最大包络，底部显示平滑 RMS 音量条和峰值保持标记；
+  - 包含直流去除、自动增益、噪声门限和峰值衰减；右上角绿点表示正在采集，红点表示麦克风打开失败；
+  - 页面只显示音频，不响应单指或双指变换。
 
 代码里仍保留“检测到 2 个触点就用双指相似变换”的分支，以后换用能同时上报两点的触摸屏时无需改渲染部分。
 
@@ -36,12 +42,13 @@
 
 | 操作 | 功能 |
 | --- | --- |
-| KEY1（PA34）短按 | 横向滑动动画切换 doge（2D）/ dancer（3D），切页后复位两页状态 |
+| KEY1（PA34）短按 | 左滑循环切换 doge → dancer → audio → doge，切页后复位各页状态 |
 | doge：不按按键，单指在屏幕上拖动 | 移动图片 |
 | doge：按住 KEY2（PA43），左右拖动 | 旋转：右拖顺时针，左拖逆时针 |
 | doge：按住 KEY2（PA43），上下拖动 | 缩放：上拖放大，下拖缩小 |
 | dancer：单指左右拖动 | 整个六卡圆环横向 3D 旋转 |
 | dancer：单指上下拖动 | 上下调整所有卡片共享的 3D 视点 |
+| audio：自动采集 | 96 列实时麦克风波形、RMS 音量条和峰值标记，触摸不改变页面状态 |
 
 - doge 图按住 KEY2 开始拖动后，先移动约 3 个像素确定方向轴，本次拖动会锁定在该轴（左右旋转或上下缩放）；松手或松开 KEY2 后可重新选择。
 - dancer 图的左右拖动改变整个圆环的基准角度，上下拖动改共享竖直视点 `vp_y_offset`；两个方向可以同时叠加，KEY2 对 dancer 图不起作用。
@@ -49,7 +56,7 @@
 - dancer 图的竖直视点限制在 `0`～`SCREEN_H` 之间，默认在圆环上方的 `80`（方便看到六张卡片的六边形轮廓）；可以上下拖动调整。
 - 缩放范围限制在 0.5×～3.0×，图片中心限制在屏幕范围内。
 - 旋转速度 / 缩放灵敏度由 `main.c` 中的 `ROTATE_DEG_PER_PX`（默认 0.3°/像素）、`ZOOM_PER_PX`（默认 0.004）、`ROTATE_3D_DEG_PER_PX`（默认 0.5°/像素）和 `VIEW_Y_PER_PX`（默认 1.0 像素/像素）控制。
-- 每次通过 KEY1 滑动切页后，两页的移动、缩放、旋转和视点状态都会恢复默认值，不会保留上一次的状态。
+- 每次通过 KEY1 滑动切页后，各页的移动、缩放、旋转、视点和音频显示状态都会恢复默认值，不会保留上一次的状态。
 - 拖动过程中松开 KEY2 后自动回到移动模式。
 
 > KEY1（PA34）是芯片的硬件 PWRKEY：短按可以切换图片，但长按 10 秒仍会强制复位，这是硬件设计。KEY2（PA43）是独立的用户按键，不会触发复位。
@@ -109,14 +116,16 @@ SDK 的通用 `"touch"` 设备只向上层给一个 `struct touch_message`（`x/
   - 每张卡片的 `clip_area` 按角度做了估算（横向 110 像素半宽、`y = 100..SCREEN_H-50`）以控制 GPU 工作量；这只是渲染裁剪优化，不改变 type2 的旋转参数
   - 每帧先用 `DRV_EPIC_DRAW_FILL` 清全屏黑底
 - GPU 使用 **render list mode**（`CONFIG_DRV_EPIC_NEW_API=y`，single core）：
-  - **doge** 和 **dancer 六卡** 都使用 `EPIC_MSG_RENDER_TO_BUF` 一次性把整个 render list 渲染到 PSRAM 中的整屏缓冲 `carousel_fb`（390×450 RGB888，526,500 字节，放在 L2 non-retention 段），完成后 `SCB_InvalidateDCache()`，再整帧 `lcd_flush()`，等待 LCD 完成
-  - KEY1 切页时先把当前页渲染到 `carousel_fb`，再把默认状态的目标页渲染到 `page_next_fb`，按约 300 ms 的进度逐帧由 GPU 合成到 `page_slide_fb` 并刷屏；doge → dancer 向左滑动，dancer → doge 向右滑动。每个动画帧使用两次带 X 偏移和屏幕裁剪的 `DRV_EPIC_DRAW_IMAGE`，不再由 CPU 逐行复制像素；两个额外整屏缓冲共占用 1,053,000 字节 PSRAM，动画期间暂停触摸处理，结束后恢复正常交互
-  - 两种模式每帧只有一次整帧 GPU 任务和一次整帧 LCD 回刷；不再使用内部 SRAM 的 56 行分条双缓冲，也删除了 `partial_done_cb` 分条刷屏路径
-  - doge 的 2D 图像和 dancer 的六张 3D 卡片共用 `carousel_fb`；切页动画额外使用 `page_next_fb` 和 `page_slide_fb`。doge 源图仍在内部 SRAM，GPU 从 SRAM 读取源图
+  - **doge**、**dancer 六卡**和 **audio 波形**都使用 `EPIC_MSG_RENDER_TO_BUF` 一次性把整个 render list 渲染到 PSRAM 中的整屏缓冲 `carousel_fb`（390×450 RGB888，526,500 字节，放在 L2 non-retention 段），完成后 `SCB_InvalidateDCache()`，再整帧 `lcd_flush()`，等待 LCD 完成
+  - KEY1 切页时先把当前页渲染到 `carousel_fb`，再把默认状态的目标页渲染到 `page_next_fb`，按约 300 ms 的进度逐帧由 GPU 合成到 `page_slide_fb` 并刷屏；三个页面统一向左循环切换。每个动画帧使用两次带 X 偏移和屏幕裁剪的 `DRV_EPIC_DRAW_IMAGE`，不再由 CPU 逐行复制像素；两个额外整屏缓冲共占用 1,053,000 字节 PSRAM，动画期间暂停触摸处理，结束后恢复正常交互
+  - audio 页每次读取最近 512 个 PCM 采样（32 ms），去除窗口直流分量后映射为 96 列最小/最大包络；约 33 ms 刷新一次，每帧约 100 个 `DRV_EPIC_DRAW_FILL` 操作完成波形、中心线、RMS 音量条、峰值和采集状态绘制
+  - 音频采集使用 `audio_server` 的 `AUDIO_TYPE_LOCAL_RECORD`，16 kHz、单声道、PCM16；回调只写 2048 采样（4 KB）的环形缓冲，显示侧通过序号一致性检查读取快照，不在回调中刷屏或打印日志
+  - 三种页面每帧只有一次整帧 GPU 任务和一次整帧 LCD 回刷；不再使用内部 SRAM 的 56 行分条双缓冲，也删除了 `partial_done_cb` 分条刷屏路径
+  - doge、dancer 和 audio 共用 `carousel_fb`；切页动画额外使用 `page_next_fb` 和 `page_slide_fb`。doge 源图仍在内部 SRAM，GPU 从 SRAM 读取源图
   - LCD 回刷由 `src/lcd.c` 完成，需要 `CONFIG_BSP_USING_LCD_FRAMEBUFFER=y`
 - 图片源数据都在内部 SRAM；`carousel_fb`、`page_next_fb` 和 `page_slide_fb` 三个整屏缓冲位于 PSRAM。`CONFIG_ROTATE_BUF_IN_SRAM` 保持关闭。
-  - 当前静态 RAM：`304,436 / 523,264` 字节（含 doge 与 dancer 圆环源图）
-  - 运行堆：约 218.8 KB 可用
+  - 当前静态 RAM：`325,468 / 523,264` 字节（含图片、音频服务和 PCM 缓冲）
+  - 剩余内部 RAM：约 193 KB
 - 渲染节流：`RENDER_MIN_INTERVAL_MS = 20`，从**帧开始**计时（不是帧结束）。如果从帧结束计时，会在每帧渲染时间之外再等 20 ms，六卡模式会被明显拖慢。
 - 串口每秒打印一行性能统计：
 
@@ -155,6 +164,7 @@ sftool -p COM4 -c SF32LB52 -m nor write_flash "bootloader\bootloader.bin@0x12010
 CONFIG_DRV_EPIC_NEW_API=y          # render list mode
 CONFIG_BSP_USING_LCD_FRAMEBUFFER=y # lcd.c 整帧回刷
 CONFIG_USING_CPU_USAGE_PROFILER=y  # cpu_get_usage() 的 CPU 统计
+CONFIG_AUDIO=y                   # audio_server 本地麦克风采集
 # CONFIG_ROTATE_BUF_IN_SRAM is not set  # 源图已在 SRAM，不需要条带旋转缓冲
 CONFIG_BSP_USING_LCD=y
 CONFIG_LCD_USING_TFT_CO5300=y
@@ -163,13 +173,14 @@ CONFIG_BSP_USING_KEY1=y
 CONFIG_BSP_USING_KEY2=y
 ```
 
-这几项中 `CONFIG_DRV_EPIC_NEW_API`、`CONFIG_BSP_USING_LCD_FRAMEBUFFER`、`CONFIG_USING_CPU_USAGE_PROFILER` 写在 `project/proj.conf` 里；`CONFIG_ROTATE_BUF_IN_SRAM` 保持关闭。
+这几项中 `CONFIG_DRV_EPIC_NEW_API`、`CONFIG_BSP_USING_LCD_FRAMEBUFFER`、`CONFIG_USING_CPU_USAGE_PROFILER`、`CONFIG_AUDIO` 写在 `project/proj.conf` 里；`CONFIG_ROTATE_BUF_IN_SRAM` 保持关闭。
 
 ## 6. 文件说明
 
 | 文件 | 说明 |
 | --- | --- |
-| `src/main.c` | render list 构建/提交、doge 2D 变换、dancer 六卡 3D 圆环 adv 旋转、KEY1 切图、KEY2 交互（保留双指分支） |
+| `src/main.c` | 三页 render list 构建/提交、doge 2D 变换、dancer 六卡 3D 圆环、audio 波形与 RMS 绘制、KEY1 GPU 滑动切页、KEY2 交互 |
+| `src/audio_wave.c/.h` | `audio_server` 麦克风打开/关闭、PCM 环形缓冲和一致性快照读取 |
 | `src/lcd.c` | LCD 整帧回刷（`open_lcd` / `lcd_flush` / `wait_lcd_flush_done`） |
 | `src/ft6146_mt.c/.h` | FT6146 INT 门控读取、上拉配置（最多两点，按 ID 跟踪） |
 | `src/doge_image.h` | 300×264 RGB565 的 doge 图片数据 |
